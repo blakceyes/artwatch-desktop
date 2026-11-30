@@ -9,6 +9,7 @@ import tkinter as tk
 import webbrowser
 import winsound
 from datetime import datetime
+from dataclasses import dataclass
 from pathlib import Path
 from tkinter import messagebox, ttk
 from urllib.parse import urlsplit
@@ -16,7 +17,7 @@ from urllib.parse import urlsplit
 import requests
 
 from sources import SitePause, fetch
-from store import accept, connect, next_scan, setting
+from store import accept, connect, next_scan, scan_streams, setting
 from accounts import FIELDS, cookie_header, protect, reveal
 from web_login import LOGIN, sign_in
 import pixiv_oauth
@@ -32,6 +33,13 @@ def display_error(error):
     if isinstance(error, requests.ConnectionError):
         return "连接失败，请检查网络或代理"
     return str(error)[:140]
+
+
+@dataclass
+class ManualCheck:
+    streams: list
+    started: bool = False
+    added: int = 0
 
 
 class Desktop:
@@ -252,6 +260,8 @@ class Desktop:
             messagebox.showerror("打开官网","Windows 无法打开登录页，请检查 HTTPS 的默认浏览器设置。",parent=parent)
 
     def reset_pixiv_scans(self):
+        for row in self.db.execute("SELECT id FROM rules WHERE site='Pixiv'"):
+            self.manual.pop(row["id"],None)
         self.db.execute("DELETE FROM scans WHERE rule IN (SELECT id FROM rules WHERE site='Pixiv')")
         self.db.execute("UPDATE rules SET ready=0,due=0,failures=0,status='等待新账号首次检查' WHERE site='Pixiv'")
         if self.db.execute("SELECT 1 FROM rules WHERE id=? AND site='Pixiv'",(self.active,)).fetchone():
@@ -313,14 +323,16 @@ class Desktop:
             return
         rule_id=int(sel[0])
         if rule_id not in self.manual:
-            self.manual[rule_id]=None
+            rule=self.db.execute("SELECT * FROM rules WHERE id=?",(rule_id,)).fetchone()
+            app_api=rule["site"]=="Pixiv" and bool(setting(self.db,pixiv_oauth.SESSION_KEY,""))
+            streams=list(scan_streams(rule,app_api))
+            self.manual[rule_id]=ManualCheck(streams,started=self.active==rule_id)
             with self.db:
                 self.db.execute("UPDATE rules SET due=0 WHERE id=?",(rule_id,))
-                self.db.execute("UPDATE scans SET due=0 WHERE rule=?",(rule_id,))
         self.poll()
 
     def show_manual_queue(self,now):
-        for rule_id in self.manual:
+        for rule_id,check in self.manual.items():
             if self.active==rule_id or not self.rules.exists(str(rule_id)):
                 continue
             row=self.db.execute("""SELECT s.due,s.note FROM rules r LEFT JOIN sites s ON s.site=r.site
@@ -328,7 +340,12 @@ class Desktop:
             if row is None:
                 continue
             remaining=(row["due"] or 0)-now
-            if remaining>0:
+            if check.started:
+                name={"artworks":"插画漫画","novels":"小说","manga":"漫画","main":"作品"}[check.streams[0]]
+                status=f"检查中 · 下一步：{name}"
+                if remaining>0:
+                    status+=f"（{remaining} 秒）"
+            elif remaining>0:
                 reason=row["note"] or "同站请求间隔"
                 status=f"已排队 · {reason} · {remaining} 秒后可检查"
             else:
@@ -410,14 +427,30 @@ class Desktop:
                                         (f"{note} · {stamp(now+delay)} 再试",now+delay,r["id"]))
                 else:
                     try:
-                        accept(self.db,r,self.scan,items,now,interval)
+                        added=accept(self.db,r,self.scan,items,now,interval)
+                        check=self.manual.get(r["id"])
+                        if check:
+                            check.added+=added
+                            stream=self.scan["stream"]
+                            cursor=self.db.execute("SELECT cursor FROM scans WHERE rule=? AND stream=?",
+                                                   (r["id"],stream)).fetchone()[0]
+                            if not cursor:
+                                check.streams.remove(stream)
+                            with self.db:
+                                if check.streams:
+                                    self.db.execute("UPDATE rules SET due=? WHERE id=?",(now,r["id"]))
+                                else:
+                                    self.manual.pop(r["id"])
+                                    summary=f"手动检查完成 · 共新增 {check.added} 件"
+                                    warning=self.db.execute("SELECT warning FROM scans WHERE rule=? AND warning<>'' LIMIT 1",(r["id"],)).fetchone()
+                                    if warning:
+                                        summary+=" · "+warning[0]
+                                    self.db.execute("UPDATE scans SET due=? WHERE rule=?",(now+interval,r["id"]))
+                                    self.db.execute("UPDATE rules SET due=?,status=? WHERE id=?",(now+interval,summary,r["id"]))
                     except ValueError as problem:
                         self.manual.pop(r["id"],None)
                         with self.db:
                             self.db.execute("UPDATE rules SET due=?,status=? WHERE id=?",(now+interval,str(problem),r["id"]))
-                    due=self.db.execute("SELECT due FROM rules WHERE id=?",(r["id"],)).fetchone()
-                    if due[0]>now:
-                        self.manual.pop(r["id"],None)
             self.refresh()
         pending=self.db.execute("SELECT site,title FROM history WHERE pending=1 ORDER BY found DESC,rowid DESC").fetchall()
         if pending:
@@ -436,7 +469,10 @@ class Desktop:
                 self.db.execute("INSERT OR REPLACE INTO sites VALUES(?,?,?)",(r["site"],now+30,""))
             proxy=setting(self.db,"proxy","")
             token=setting(self.db,pixiv_oauth.SESSION_KEY,"") if r["site"]=="Pixiv" else ""
-            self.scan=next_scan(self.db,r,app_api=bool(token))
+            check=self.manual.get(r["id"])
+            if check:
+                check.started=True
+            self.scan=next_scan(self.db,r,app_api=bool(token),stream=check.streams[0] if check else None)
             scan=self.scan
             account=setting(self.db,"account:"+r["site"],"")
             def work():

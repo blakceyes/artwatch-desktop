@@ -10,6 +10,32 @@ from store import accept, connect, next_scan
 
 
 class UpdateFlow(unittest.TestCase):
+    def test_one_manual_round_even_if_next_stream_runs_after_interval(self):
+        db=connect(":memory:")
+        root=tk.Tk()
+        self.addCleanup(db.close)
+        self.addCleanup(root.destroy)
+        db.execute("INSERT INTO rules(site,kind,query) VALUES('Pixiv','标签组合','风景')")
+        ui=Desktop(root,db)
+        ui.rules.selection_set("1")
+        with patch("app.time.time",return_value=1000) as clock, patch("app.threading.Thread") as worker:
+            ui.check_selected()
+            self.assertEqual(ui.scan["stream"],"artworks")
+            ui.results.put((Page([]),None))
+            ui.poll()
+            self.assertIn("检查中",ui.rules.set("1","检查状态"))
+            ui.check_selected()
+            clock.return_value=2000
+            ui.poll()
+            self.assertEqual(ui.scan["stream"],"novels")
+            ui.results.put((Page([]),None))
+            ui.poll()
+            ui.poll()
+            self.assertEqual(worker.return_value.start.call_count,2)
+            self.assertFalse(ui.manual)
+            self.assertEqual(ui.rules.set("1","检查状态"),"手动检查完成 · 共新增 0 件")
+            self.assertEqual([r[0] for r in db.execute("SELECT due FROM scans")],[2900,2900])
+
     def test_manual_check_priority_cooldown_and_repeat_clicks(self):
         db=connect(":memory:")
         root=tk.Tk()

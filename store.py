@@ -34,13 +34,20 @@ def connect(path):
     return db
 
 
-def next_scan(db, rule, app_api=False):
-    streams = ("artworks","novels") if rule["site"]=="Pixiv" and rule["kind"]=="标签组合" else ("main",)
+def scan_streams(rule, app_api=False):
     if app_api and rule["kind"]=="作者":
-        streams=("artworks","manga","novels")
+        return ("artworks","manga","novels")
+    if rule["site"]=="Pixiv" and rule["kind"]=="标签组合":
+        return ("artworks","novels")
+    return ("main",)
+
+
+def next_scan(db, rule, app_api=False, stream=None):
     with db:
-        for stream in streams:
-            db.execute("INSERT OR IGNORE INTO scans(rule,stream) VALUES(?,?)",(rule["id"],stream))
+        for name in scan_streams(rule,app_api):
+            db.execute("INSERT OR IGNORE INTO scans(rule,stream) VALUES(?,?)",(rule["id"],name))
+    if stream:
+        return db.execute("SELECT * FROM scans WHERE rule=? AND stream=?",(rule["id"],stream)).fetchone()
     return db.execute("SELECT * FROM scans WHERE rule=? ORDER BY due,stream LIMIT 1",(rule["id"],)).fetchone()
 
 
