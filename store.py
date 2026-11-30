@@ -29,6 +29,8 @@ def connect(path):
     """)
     columns = {row['name'] for row in db.execute('PRAGMA table_info(scans)')}
     with db:
+        if 'paused' not in {row['name'] for row in db.execute('PRAGMA table_info(rules)')}:
+            db.execute('ALTER TABLE rules ADD COLUMN paused INTEGER NOT NULL DEFAULT 0')
         if 'batch_count' not in columns:
             db.execute('ALTER TABLE scans ADD COLUMN batch_count INTEGER NOT NULL DEFAULT 0')
         if 'anchor_time' not in columns:

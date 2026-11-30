@@ -10,6 +10,46 @@ from store import accept, connect, next_scan
 
 
 class UpdateFlow(unittest.TestCase):
+    def test_paused_rule_skips_manual_and_auto_checks(self):
+        db=connect(":memory:")
+        root=tk.Tk()
+        self.addCleanup(db.close)
+        self.addCleanup(root.destroy)
+        db.execute("INSERT INTO rules(site,kind,query) VALUES('Pixiv','作者','11')")
+        ui=Desktop(root,db)
+        ui.rules.selection_set("1")
+        ui.toggle_pause()
+        with patch("app.threading.Thread") as worker:
+            ui.check_selected()
+            ui.poll()
+            worker.assert_not_called()
+            self.assertEqual(ui.rules.set("1","检查状态"),"已暂停")
+            ui.toggle_pause()
+            ui.poll()
+            worker.return_value.start.assert_called_once()
+            ui.toggle_pause()
+            ui.results.put((Page([('12','title','url')]),None))
+            ui.poll()
+            self.assertFalse(db.execute("SELECT * FROM seen").fetchone())
+
+    def test_tag_editor_chips_and_multiword_suggestions(self):
+        from tag_editor import TagEditor
+        root=tk.Tk()
+        self.addCleanup(root.destroy)
+        widget=TagEditor(root,"")
+        widget.set_site("Pixiv")
+        widget.text.set("風景 夜景 風景")
+        widget.commit()
+        self.assertEqual(widget.values,["風景","夜景"])
+        chip=widget.chips.winfo_children()[0].winfo_children()[0]
+        chip.winfo_children()[-1].invoke()
+        self.assertEqual(widget.values,["夜景"])
+        widget.set_site("ExHentai")
+        widget.listbox.insert(0,"artist:sample author")
+        widget.listbox.selection_set(0)
+        widget.pick(None)
+        self.assertEqual(widget.values,['artist:"sample author$"'])
+
     def test_one_manual_round_even_if_next_stream_runs_after_interval(self):
         db=connect(":memory:")
         root=tk.Tk()

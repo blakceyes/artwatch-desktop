@@ -21,6 +21,7 @@ from store import accept, connect, next_scan, scan_streams, setting
 from accounts import FIELDS, cookie_header, protect, reveal
 from web_login import LOGIN, sign_in
 import pixiv_oauth
+from tag_editor import TagEditor
 
 
 def stamp(value):
@@ -78,8 +79,11 @@ class Desktop:
         actions.pack(fill="x",pady=(0,10))
         ttk.Button(actions,text="＋ 添加订阅",style="Accent.TButton",command=self.add_dialog).pack(side="left")
         ttk.Button(actions,text="检查所选",command=self.check_selected).pack(side="left",padx=8)
+        self.pause_button=ttk.Button(actions,text="暂停",command=self.toggle_pause,state="disabled")
+        self.pause_button.pack(side="left",padx=(0,8))
         ttk.Button(actions,text="移除",command=self.remove).pack(side="left")
         self.rules = self.table(sub, ("平台","类型","订阅条件","上次成功","检查状态"),(84,62,180,105,245))
+        self.rules.bind("<<TreeviewSelect>>",lambda _:self.update_pause_button())
         self.hist = self.table(hist, ("发现时间","平台","作品"),(125,85,560))
         self.hist.bind("<Double-1>",lambda _:self.open_selected())
         ttk.Button(hist,text="打开所选作品",command=self.open_selected).pack(anchor="e",pady=(8,0))
@@ -111,6 +115,8 @@ class Desktop:
                 state=f'{r["note"]} · {stamp(r["hold"])} 再试'
             if self.active==r["id"]:
                 state="正在检查…"
+            if r["paused"]:
+                state="已暂停"
             self.rules.insert("", "end",iid=str(r["id"]),values=(r["site"],r["kind"],r["query"],stamp(r["last_ok"]),state))
         if selected and self.rules.exists(selected[0]):
             self.rules.selection_set(selected[0])
@@ -147,6 +153,7 @@ class Desktop:
         hint.grid(row=2,column=0,columnspan=2,sticky="w")
         entry=ttk.Entry(p,width=52)
         entry.grid(row=3,column=0,columnspan=2,sticky="ew",pady=6)
+        tags=TagEditor(p,setting(self.db,"proxy",""))
         def hints(*_):
             choices=("作者","标签组合") if site.get()=="Pixiv" else ("作者","标签组合","全部新作")
             choice.configure(values=choices)
@@ -154,15 +161,27 @@ class Desktop:
                 kind.set("作者")
             gallery=site.get()!="Pixiv"
             hints_by_kind={"作者":"画师标签名，例如 kantoku" if gallery else "创作者数字 ID 或主页链接",
-                           "标签组合":"站内搜索条件，例如 parody:touhou$ language:chinese$" if gallery else "用空格分隔标签，例如 風景 夜景",
+                           "标签组合":"输入标签，点击联想词或按回车添加",
                            "全部新作":"追踪此画廊向你展示的全部新上传"}
             hint.configure(text=hints_by_kind[kind.get()])
             entry.configure(state="disabled" if kind.get()=="全部新作" else "normal")
+            if kind.get()=="标签组合":
+                entry.grid_remove()
+                tags.grid(row=3,column=0,columnspan=2,sticky="ew",pady=6)
+                tags.set_site(site.get())
+                tags.input.focus_set()
+            else:
+                tags.grid_remove()
+                tags.set_site(None)
+                entry.grid()
         for var in (site,kind):
             var.trace_add("write",hints)
         hints()
         def save():
             q="全部新作" if kind.get()=="全部新作" else entry.get().strip()
+            if kind.get()=="标签组合":
+                tags.commit()
+                q=" ".join(tags.values)
             if not q:
                 return messagebox.showinfo("添加订阅","请输入订阅条件。",parent=win)
             if site.get()=="Pixiv" and kind.get()=="作者":
@@ -183,7 +202,7 @@ class Desktop:
             self.refresh()
         ttk.Button(p,text="添加并开始检查",style="Accent.TButton",command=save).grid(row=4,column=0,columnspan=2,sticky="e",pady=(10,0))
         entry.focus_set()
-        win.bind("<Return>",lambda _:save())
+        entry.bind("<Return>",lambda _:save())
 
     def settings(self):
         win,p=self.dialog("检查设置")
@@ -316,12 +335,34 @@ class Desktop:
         threading.Thread(target=worker,daemon=True).start()
         win.after(250,check)
 
+    def update_pause_button(self):
+        selected=self.rules.selection()
+        row=self.db.execute("SELECT paused FROM rules WHERE id=?",selected).fetchone() if selected else None
+        self.pause_button.configure(text="恢复" if row and row[0] else "暂停",state="normal" if row else "disabled")
+
+    def toggle_pause(self):
+        sel=self.rules.selection()
+        if not sel:
+            return
+        rule_id=int(sel[0])
+        with self.db:
+            self.db.execute("""UPDATE rules SET paused=1-paused,
+                due=CASE WHEN paused=1 THEN 0 ELSE due END WHERE id=?""",(rule_id,))
+        self.manual.pop(rule_id,None)
+        if self.active==rule_id:
+            self.discard_active=True
+        self.refresh()
+        self.update_pause_button()
+
     def check_selected(self):
         sel=self.rules.selection()
         if not sel:
             self.footer.configure(text="请先选中一项订阅，再点击「检查所选」。")
             return
         rule_id=int(sel[0])
+        if self.db.execute("SELECT paused FROM rules WHERE id=?",(rule_id,)).fetchone()[0]:
+            self.footer.configure(text="这项订阅已暂停，点击「恢复」后可继续检查。")
+            return
         if rule_id not in self.manual:
             rule=self.db.execute("SELECT * FROM rules WHERE id=?",(rule_id,)).fetchone()
             app_api=rule["site"]=="Pixiv" and bool(setting(self.db,pixiv_oauth.SESSION_KEY,""))
@@ -458,7 +499,7 @@ class Desktop:
             with self.db:
                 self.db.execute("UPDATE history SET pending=0 WHERE pending=1")
         eligible={row["id"]:row for row in self.db.execute("""SELECT r.* FROM rules r
-            LEFT JOIN sites s ON s.site=r.site WHERE r.due<=? AND COALESCE(s.due,0)<=?
+            LEFT JOIN sites s ON s.site=r.site WHERE r.paused=0 AND r.due<=? AND COALESCE(s.due,0)<=?
             ORDER BY r.due,r.id""",(now,now))}
         r=next((eligible[i] for i in self.manual if i in eligible),None)
         if r is None:
