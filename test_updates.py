@@ -209,6 +209,37 @@ class UpdateFlow(unittest.TestCase):
 
 
 class GalleryScan(unittest.TestCase):
+    def test_shared_gallery_account_states(self):
+        from accounts import protect
+        import gallery_session as g
+        from requests import Response
+        login=protect(g.PREFIX+'a'*32)
+        with patch.object(g,'read_page') as read:
+            response=Response()
+            response.status_code=200
+            response._content=b'<a class="glink">gallery</a>'
+            read.return_value=response
+            self.assertEqual(g.verify_ex_account(login,''),('已验证',login))
+            read.assert_called_once_with(g.PREFIX+'a'*32,'ExHentai',g.CHECK['ExHentai'],'')
+            response._content=b'<html></html>'
+            self.assertEqual(g.verify_ex_account(login,''),('未确认访问权限',None))
+            read.side_effect=TimeoutError()
+            self.assertIn('待验证',g.verify_ex_account(login,'')[0])
+
+    def test_profile_still_referenced_after_single_site_changes(self):
+        from accounts import protect
+        import gallery_session as g
+        db=connect(':memory:')
+        root=tk.Tk()
+        self.addCleanup(db.close)
+        self.addCleanup(root.destroy)
+        app=Desktop(root,db)
+        ref=g.PREFIX+'c'*32
+        db.execute("INSERT INTO settings VALUES('account:E-Hentai',?)",(protect(ref),))
+        with patch('app.threading.Thread') as thread:
+            app.retire_gallery_profile(protect(ref))
+            thread.assert_not_called()
+
     def test_gallery_verify_retry_reuses_profile_and_finishes_explicitly(self):
         import threading
         from requests import Response

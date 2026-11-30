@@ -14,7 +14,7 @@ from urllib.parse import urlsplit, urlencode
 from bs4 import BeautifulSoup
 import requests
 
-from accounts import protect
+from accounts import protect, reveal
 
 PREFIX = "artwatch-profile:"
 BROWSERS = {"msedge.exe", "chrome.exe", "brave.exe", "vivaldi.exe"}
@@ -71,7 +71,14 @@ def read_page(reference, site, url, proxy, params=None):
     if params:
         url=url+'?'+urlencode(params)
     with background(profile, proxy) as context:
-        page=context.new_page()
+        if site=='ExHentai':
+            share_gallery_login(context)
+        return navigate(context,url)
+
+
+def navigate(context,url):
+    page=context.new_page()
+    try:
         page.route('**/*',lambda route: route.abort() if route.request.resource_type in ('image','media','font') else route.continue_())
         response=page.goto(url, wait_until="domcontentloaded", timeout=25000)
         if response is None:
@@ -85,6 +92,42 @@ def read_page(reference, site, url, proxy, params=None):
         result._content=page.content().encode()
         result.encoding='utf-8'
         return result
+    finally:
+        page.close()
+
+
+def share_gallery_login(context):
+    identity={c['name']:c for c in context.cookies(CHECK['E-Hentai'])
+              if c['name'] in ('ipb_member_id','ipb_pass_hash') and c['value']}
+    if len(identity)==2:
+        context.add_cookies([dict(name=c['name'],value=c['value'],url=CHECK['ExHentai'],
+                                  httpOnly=True,secure=True) for c in identity.values()])
+
+
+def check_ex(reference,proxy):
+    try:
+        response=read_page(reference,'ExHentai',CHECK['ExHentai'],proxy)
+        if verified('ExHentai',response):
+            return '已验证'
+        if response.status_code==200:
+            return '未确认访问权限'
+        return f'待验证（HTTP {response.status_code}）'
+    except Exception:
+        return '待验证（网络或浏览器错误）'
+
+
+def verify_ex_account(encrypted,proxy):
+    reference=reveal(encrypted)
+    if reference.startswith(PREFIX):
+        status=check_ex(reference,proxy)
+        return status, encrypted if status=='已验证' else None
+    from web_login import verify
+    try:
+        return '已验证',verify('ExHentai',reference,proxy)
+    except ValueError:
+        return '未确认访问权限',None
+    except requests.RequestException:
+        return '待验证（网络错误）',None
 
 
 def verified(site,response):

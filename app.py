@@ -234,19 +234,27 @@ class Desktop:
             row=ttk.Frame(p)
             row.pack(fill="x",pady=2)
             stored=bool(setting(self.db,"account:"+site,"") or (site=="Pixiv" and setting(self.db,pixiv_oauth.SESSION_KEY,"")))
-            status[site]=tk.StringVar(value=site+(" · 已保存" if stored else " · 未登录"))
+            caption=setting(self.db,"access:"+site,"已保存" if stored else "未登录") if site in gallery_session.CHECK else ("已保存" if stored else "未登录")
+            if site=="ExHentai" and not stored and setting(self.db,"account:E-Hentai",""):
+                caption=setting(self.db,"access:ExHentai","待验证")
+            status[site]=tk.StringVar(value=f"{site} · {caption}")
             ttk.Label(row,textvariable=status[site],width=23).pack(side="left")
             if site=="Pixiv":
                 ttk.Button(row,text="默认浏览器登录 Pixiv",command=lambda:self.browser_login(win,"Pixiv",proxy.get().strip(),status["Pixiv"],deletions["Pixiv"],oauth=True)).pack(side="left")
+            elif site=="E-Hentai":
+                ttk.Button(row,text="登录画廊账号",command=lambda:self.browser_login(win,"E-Hentai",proxy.get().strip(),status, deletions)).pack(side="left")
             else:
-                ttk.Button(row,text="默认浏览器登录",command=lambda s=site:self.browser_login(win,s,proxy.get().strip(),status[s],deletions[s])).pack(side="left")
+                ttk.Button(row,text="重试里站验证",command=lambda:self.browser_login(win,"ExHentai",proxy.get().strip(),status,deletions,retry=True)).pack(side="left")
             field=ttk.Frame(advanced)
             field.pack(fill="x",pady=2)
             ttk.Label(field,text=site,width=13).pack(side="left")
             entries[site]=ttk.Entry(field,show="●",width=34)
             entries[site].pack(side="left")
-            deletions[site]=tk.BooleanVar()
-            ttk.Checkbutton(row,text="清除",variable=deletions[site]).pack(side="left")
+            if site=="ExHentai":
+                deletions[site]=deletions["E-Hentai"]
+            else:
+                deletions[site]=tk.BooleanVar()
+                ttk.Checkbutton(row,text="清除画廊账号" if site=="E-Hentai" else "清除",variable=deletions[site]).pack(side="left")
         ttk.Label(p,text="Pixiv 授权完成后可关闭浏览器，作品订阅由 ArtWatch 继续检查。").pack(anchor="w",pady=(6,0))
         def toggle_manual():
             if advanced.winfo_manager():
@@ -281,6 +289,7 @@ class Desktop:
                 for site,value in changes.items():
                     if site in gallery_session.CHECK:
                         old_profiles.append(setting(self.db,"account:"+site,""))
+                        self.db.execute("DELETE FROM settings WHERE key=?",("access:"+site,))
                     if site=="Pixiv" and setting(self.db,pixiv_oauth.SESSION_KEY,""):
                         self.db.execute("DELETE FROM settings WHERE key=?",(pixiv_oauth.SESSION_KEY,))
                         self.reset_pixiv_scans()
@@ -299,6 +308,10 @@ class Desktop:
         except ValueError:
             return
         if reference.startswith(gallery_session.PREFIX):
+            for site in gallery_session.CHECK:
+                current=setting(self.db,"account:"+site,"")
+                if current and reveal(current)==reference:
+                    return
             threading.Thread(target=gallery_session.discard,args=(reference,),daemon=True).start()
 
     def reset_pixiv_scans(self):
@@ -310,23 +323,30 @@ class Desktop:
         if self.db.execute("SELECT 1 FROM rules WHERE id=? AND site='Pixiv'",(self.active,)).fetchone():
             self.discard_active=True
 
-    def browser_login(self,parent,site,proxy,status,clear,oauth=False):
+    def browser_login(self,parent,site,proxy,status,clear,oauth=False,retry=False):
         if proxy and (urlsplit(proxy).scheme not in ("http","https") or not urlsplit(proxy).hostname):
             return messagebox.showinfo("代理地址","请先填写有效的 HTTP 代理地址。",parent=parent)
+        saved=setting(self.db,"account:E-Hentai","")
+        if retry and not saved:
+            return messagebox.showinfo("里站验证","请先登录画廊账号。",parent=parent)
+        if not oauth:
+            gallery_status=status
+            status=gallery_status[site]
+            clear=clear[site]
         win=tk.Toplevel(parent)
         win.title(f"{site} 网页登录")
         win.transient(parent)
         win.grab_set()
         old_status=status.get()
         prompt=("请在默认浏览器完成 Pixiv 登录。\n若浏览器显示「表单不安全」，请返回并取消本次登录。"
-                if oauth else f"请在专用窗口登录 {site}。看到已登录后，回到此处点「我已登录，立即验证」。\n验证会关闭这个专用窗口。")
+                if oauth else ("正在使用已保存的画廊账号验证里站…" if retry else "请在专用窗口登录画廊账号，然后点击「我已登录，立即验证」。\nArtWatch 会用同一账号分别检查表站和里站。"))
         prompt_var=tk.StringVar(win,value=prompt)
         ttk.Label(win,textvariable=prompt_var,padding=18).pack()
         cancel=threading.Event()
         finish=threading.Event()
         phases=queue.Queue()
         results=queue.Queue()
-        status.set(site+" · 等待登录")
+        status.set(site+(" · 验证中" if retry else " · 等待登录"))
         def close():
             cancel.set()
             status.set(old_status)
@@ -334,7 +354,7 @@ class Desktop:
             if parent.winfo_exists():
                 parent.grab_set()
         win.protocol("WM_DELETE_WINDOW",close)
-        if not oauth:
+        if not oauth and not retry:
             def verify_now():
                 verify_button.configure(state="disabled")
                 prompt_var.set("正在关闭专用窗口并验证登录…")
@@ -345,8 +365,13 @@ class Desktop:
         ttk.Button(win,text="取消",command=close).pack(pady=(0,12))
         def worker():
             try:
-                encrypted=pixiv_oauth.authorize(proxy,cancel) if oauth else gallery_session.login(site,proxy,cancel,finish,phases.put)
+                encrypted=saved if retry else (pixiv_oauth.authorize(proxy,cancel) if oauth else gallery_session.login("E-Hentai",proxy,cancel,finish,phases.put))
                 if cancel.is_set() and encrypted and not oauth:
+                    return
+                if encrypted and not oauth:
+                    phases.put("正在检查里站访问权限…")
+                    ex_state,ex_account=gallery_session.verify_ex_account(encrypted,proxy)
+                    results.put(((encrypted,ex_state,ex_account),None))
                     return
                 results.put((encrypted,None))
             except ValueError as error:
@@ -357,7 +382,8 @@ class Desktop:
             if not phases.empty():
                 prompt_var.set(phases.get_nowait())
                 status.set(site+" · 验证中")
-                verify_button.configure(state="disabled")
+                if not retry and not oauth:
+                    verify_button.configure(state="disabled")
             try:
                 encrypted,error=results.get_nowait()
             except queue.Empty:
@@ -367,17 +393,32 @@ class Desktop:
             if error:
                 return messagebox.showinfo("网页登录",error,parent=parent)
             if encrypted:
-                previous=setting(self.db,"account:"+site,"")
-                with self.db:
-                    if oauth or site=="Pixiv" and setting(self.db,pixiv_oauth.SESSION_KEY,""):
-                        self.reset_pixiv_scans()
-                        self.db.execute("DELETE FROM settings WHERE key=?",(pixiv_oauth.SESSION_KEY,))
-                    self.db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)",(pixiv_oauth.SESSION_KEY if oauth else "account:"+site,encrypted))
-                    self.db.execute("UPDATE rules SET due=0 WHERE site=?",(site,))
                 if not oauth:
-                    gallery_session.mark_saved(site,reveal(encrypted))
-                    if previous and reveal(previous)!=reveal(encrypted):
-                        self.retire_gallery_profile(previous)
+                    account,ex_state,ex_account=encrypted
+                    previous_accounts=[setting(self.db,"account:"+s,"") for s in gallery_session.CHECK]
+                    with self.db:
+                        if not retry:
+                            self.db.execute("INSERT OR REPLACE INTO settings VALUES('account:E-Hentai',?)",(account,))
+                            self.db.execute("INSERT OR REPLACE INTO settings VALUES('access:E-Hentai','已验证')")
+                            self.db.execute("UPDATE rules SET due=0 WHERE site='E-Hentai'")
+                        self.db.execute("INSERT OR REPLACE INTO settings VALUES('access:ExHentai',?)",(ex_state,))
+                        if ex_account or not retry:
+                            self.db.execute("INSERT OR REPLACE INTO settings VALUES('account:ExHentai',?)",(ex_account or "",))
+                        if ex_account:
+                            self.db.execute("UPDATE rules SET due=0 WHERE site='ExHentai'")
+                    if not retry:
+                        gallery_session.mark_saved("E-Hentai",reveal(account))
+                        gallery_status["E-Hentai"].set("E-Hentai · 已验证")
+                    gallery_status["ExHentai"].set("ExHentai · "+ex_state)
+                    for old in set(previous_accounts):
+                        self.retire_gallery_profile(old)
+                    clear.set(False)
+                    self.refresh()
+                    return
+                with self.db:
+                    self.reset_pixiv_scans()
+                    self.db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)",(pixiv_oauth.SESSION_KEY,encrypted))
+                    self.db.execute("UPDATE rules SET due=0 WHERE site=?",(site,))
                 clear.set(False)
                 status.set(site+" · 已验证")
                 self.refresh()
