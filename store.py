@@ -1,5 +1,6 @@
 import sqlite3
 import json
+from sources import required_rating
 
 
 def connect(path):
@@ -22,6 +23,14 @@ def connect(path):
             anchor TEXT, head TEXT DEFAULT '[]', cursor TEXT DEFAULT '', warning TEXT DEFAULT '',
             PRIMARY KEY(rule,stream));
     """)
+    if not setting(db,"pixiv_rating_fix",""):
+        with db:
+            candidates = db.execute("SELECT id,query FROM rules WHERE site='Pixiv' AND kind='标签组合'").fetchall()
+            for rule in candidates:
+                if required_rating(rule["query"]) is not None:
+                    db.execute("DELETE FROM scans WHERE rule=?", (rule["id"],))
+                    db.execute("UPDATE rules SET ready=0,last_ok=0,due=0,failures=0,status='等待验证作品分级' WHERE id=?", (rule["id"],))
+            db.execute("INSERT INTO settings VALUES('pixiv_rating_fix','1')")
     return db
 
 
@@ -65,7 +74,11 @@ def accept(db, rule, scan, page, now, interval):
         db.execute("""UPDATE scans SET anchor=?,head=?,cursor=?,due=?,warning=? WHERE rule=? AND stream=?""",
                    (json.dumps(anchor) if more else head,head,page.cursor if more else "",due,warning,rule["id"],scan["stream"]))
         earliest,ready = db.execute("SELECT MIN(due),MIN(anchor IS NOT NULL) FROM scans WHERE rule=?",(rule["id"],)).fetchone()
-        status = "正在补查后续页面" if more else f"本页新增 {count} 件 · 读到 {len(items)} 件"
+        label = {"novels":"小说", "artworks":"插画漫画"}.get(scan["stream"],"作品")
+        if anchor is None:
+            status = f"{label}首次检查 · 已记住 {len(items)} 件"
+        else:
+            status = "正在补查后续页面" if more else f"{label}本页新增 {count} 件 · 读到 {len(items)} 件"
         alerts = db.execute("SELECT warning FROM scans WHERE rule=? AND warning<>'' LIMIT 1",(rule["id"],)).fetchone()
         db.execute("UPDATE rules SET ready=?,last_ok=?,due=?,status=?,failures=0 WHERE id=?",
                    (ready,now if not more else rule["last_ok"],earliest,alerts[0] if alerts else status,rule["id"]))

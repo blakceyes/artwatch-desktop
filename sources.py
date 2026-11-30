@@ -1,5 +1,6 @@
 import re
 import time
+import unicodedata
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from dataclasses import dataclass
@@ -91,15 +92,30 @@ class Page:
     limited: bool = False
 
 
+def required_rating(query):
+    terms = unicodedata.normalize("NFKC", query).upper().split()
+    if "OR" in terms:
+        return None
+    if "R-18G" in terms:
+        return 2
+    if "R-18" in terms:
+        return 1
+    return None
+
+
 def fetch(site, kind, query, proxy, stream, cursor, cookie):
     params = {}
+    rating = None
     if site == "Pixiv":
         base = "https://www.pixiv.net"
         if kind == "作者":
             url = f"{base}/ajax/user/{query}/profile/all"
         else:
+            rating = required_rating(query)
+            if rating is not None and not cookie:
+                raise ValueError("需要 Pixiv 登录 · 请在设置中保存登录 Cookie")
             url = f"{base}/ajax/search/{stream}/{quote(query, safe='')}"
-            params = dict(word=query, order="date_d", s_mode="s_tag_full", mode="all", p=int(cursor or 1))
+            params = dict(word=query, order="date_d", s_mode="s_tag_full", mode="r18" if rating else "all", p=int(cursor or 1))
     else:
         base = {"E-Hentai":"https://e-hentai.org", "ExHentai":"https://exhentai.org"}[site]
         if site == "ExHentai" and not cookie:
@@ -130,6 +146,12 @@ def fetch(site, kind, query, proxy, stream, cursor, cookie):
         works.extend(novel(str(i), "") for i in novels)
         return Page(works)
     group = body["novel" if stream == "novels" else "illustManga"]
+    if rating is not None:
+        records = [row for row in group["data"] if not row.get("isAdContainer")]
+        visible = [row for row in records if str(row.get("xRestrict")) == str(rating) and not row.get("isMasked")]
+        if records and not visible or not records and str(query).upper().strip() in ("R-18", "R-18G") and not cursor:
+            raise ValueError("未读到目标分级 · 请检查 Pixiv 登录和账号的作品显示设置")
+        group["data"] = visible
     if stream == "novels":
         works = [novel(str(i["id"]), i.get("title")) for i in group["data"] if not i.get("isAdContainer")]
     else:

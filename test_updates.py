@@ -99,6 +99,44 @@ class GalleryScan(unittest.TestCase):
             fetch("ExHentai","全部新作","","","main","",cookie)
 
 
+class PixivRating(unittest.TestCase):
+    @patch("sources.requests.get")
+    def test_rating_visibility_and_notification(self,get):
+        from requests import Response
+        import json
+        def search():
+            return fetch("Pixiv","标签组合","R-18","","artworks","","test-session")
+        def feed(rows):
+            res=Response()
+            res.status_code=200
+            res._content=json.dumps({"body":{"illustManga":{"data":rows,"lastPage":1,"total":len(rows)}}}).encode()
+            get.return_value=res
+        with self.assertRaisesRegex(ValueError,"登录"):
+            fetch("Pixiv","标签组合","R-18","","artworks","","")
+        get.assert_not_called()
+        public={"id":"100","xRestrict":0}
+        old={"id":"101","xRestrict":1}
+        new={"id":"102","xRestrict":1}
+        feed([public])
+        with self.assertRaisesRegex(ValueError,"分级"):
+            search()
+        feed([dict(old,isMasked=True)])
+        with self.assertRaisesRegex(ValueError,"分级"):
+            search()
+        db=connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("INSERT INTO rules(site,kind,query) VALUES('Pixiv','标签组合','R-18')")
+        rule=db.execute("SELECT * FROM rules").fetchone()
+        scan=next_scan(db,rule)
+        feed([public,old])
+        self.assertEqual(accept(db,rule,scan,search(),100,60),0)
+        scan=db.execute("SELECT * FROM scans WHERE stream='artworks'").fetchone()
+        feed([new,public,old])
+        self.assertEqual(accept(db,rule,scan,search(),160,60),1)
+        self.assertEqual(db.execute("SELECT work,pending FROM history").fetchone()[:],("102",1))
+        self.assertEqual(get.call_args.kwargs["params"]["mode"],"r18")
+
+
 if __name__=="__main__":
     unittest.main()
 

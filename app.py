@@ -225,6 +225,7 @@ class Desktop:
         if sel:
             with self.db:
                 self.db.execute("UPDATE rules SET due=0 WHERE id=?",sel)
+                self.db.execute("UPDATE scans SET due=0 WHERE rule=?",sel)
             self.refresh()
 
     def remove(self):
