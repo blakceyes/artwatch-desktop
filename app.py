@@ -1,0 +1,296 @@
+import ctypes
+import os
+import queue
+import re
+import sqlite3
+import threading
+import time
+import tkinter as tk
+import webbrowser
+import winsound
+from datetime import datetime
+from pathlib import Path
+from tkinter import messagebox, ttk
+from urllib.parse import urlsplit
+
+import requests
+
+from sources import SitePause, fetch
+from store import accept, connect, setting
+
+
+def stamp(value):
+    return datetime.fromtimestamp(value).strftime("%m-%d %H:%M") if value else "—"
+
+
+def display_error(error):
+    if isinstance(error, requests.Timeout):
+        return "连接超时，请检查网络或代理"
+    if isinstance(error, requests.ConnectionError):
+        return "连接失败，请检查网络或代理"
+    return str(error)[:140]
+
+
+class Desktop:
+    def __init__(self, root, db):
+        self.root, self.db = root, db
+        self.results = queue.Queue()
+        self.active = None
+        self.banner = None
+        root.title("ArtWatch · 作品订阅")
+        root.geometry("950x610")
+        root.minsize(790, 490)
+        style = ttk.Style()
+        style.theme_use("clam")
+        root.option_add("*Font", ("Microsoft YaHei UI", 10))
+        style.configure(".", font=("Microsoft YaHei UI", 10))
+        style.configure("Treeview", rowheight=32, background="white", fieldbackground="white")
+        style.configure("Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold"))
+        style.configure("Accent.TButton", foreground="white", background="#155e63", padding=(12,6))
+        style.map("Accent.TButton", background=[("active","#104c50")])
+        outer = ttk.Frame(root, padding=18)
+        outer.pack(fill="both", expand=True)
+        top = ttk.Frame(outer)
+        top.pack(fill="x", pady=(0,12))
+        ttk.Label(top, text="作品订阅", font=("Microsoft YaHei UI",19,"bold")).pack(side="left")
+        ttk.Button(top,text="设置",command=self.settings).pack(side="right")
+        ttk.Button(top,text="测试提醒",command=lambda:self.popup("测试提醒","发现新作品时，你会看到这个弹窗并听到提示音。")).pack(side="right",padx=8)
+        self.book = ttk.Notebook(outer)
+        self.book.pack(fill="both", expand=True)
+        sub, hist = ttk.Frame(self.book,padding=12), ttk.Frame(self.book,padding=12)
+        self.book.add(sub,text="  我的订阅  ")
+        self.book.add(hist,text="  更新记录  ")
+        actions = ttk.Frame(sub)
+        actions.pack(fill="x",pady=(0,10))
+        ttk.Button(actions,text="＋ 添加订阅",style="Accent.TButton",command=self.add_dialog).pack(side="left")
+        ttk.Button(actions,text="检查所选",command=self.check_selected).pack(side="left",padx=8)
+        ttk.Button(actions,text="移除",command=self.remove).pack(side="left")
+        self.rules = self.table(sub, ("平台","类型","订阅条件","上次成功","检查状态"),(84,62,180,105,245))
+        self.hist = self.table(hist, ("发现时间","平台","作品"),(125,85,560))
+        self.hist.bind("<Double-1>",lambda _:self.open_selected())
+        ttk.Button(hist,text="打开所选作品",command=self.open_selected).pack(anchor="e",pady=(8,0))
+        self.footer = ttk.Label(outer)
+        self.footer.pack(anchor="w",pady=(10,0))
+        self.refresh()
+        root.after(250,self.tick)
+
+    def table(self, parent, columns, widths):
+        frame = ttk.Frame(parent)
+        frame.pack(fill="both",expand=True)
+        view = ttk.Treeview(frame,columns=columns,show="headings",selectmode="browse")
+        for name,width in zip(columns,widths):
+            view.heading(name,text=name,anchor="w")
+            view.column(name,width=width,minwidth=45)
+        bar=ttk.Scrollbar(frame,command=view.yview)
+        view.configure(yscrollcommand=bar.set)
+        bar.pack(side="right",fill="y")
+        view.pack(fill="both",expand=True)
+        return view
+
+    def refresh(self):
+        selected = self.rules.selection()
+        self.rules.delete(*self.rules.get_children())
+        now=time.time()
+        for r in self.db.execute("SELECT r.*, s.due AS hold,s.note FROM rules r LEFT JOIN sites s ON s.site=r.site ORDER BY id"):
+            state = r["status"]
+            if r["hold"] and r["hold"]>now and r["note"]:
+                state=f'{r["note"]} · {stamp(r["hold"])} 再试'
+            if self.active==r["id"]:
+                state="正在检查…"
+            self.rules.insert("", "end",iid=str(r["id"]),values=(r["site"],r["kind"],r["query"],stamp(r["last_ok"]),state))
+        if selected and self.rules.exists(selected[0]):
+            self.rules.selection_set(selected[0])
+        selected_history=self.hist.selection()
+        self.hist.delete(*self.hist.get_children())
+        for r in self.db.execute("SELECT rowid,* FROM history ORDER BY found DESC,rowid DESC LIMIT 500"):
+            self.hist.insert("","end",iid=str(r["rowid"]),values=(stamp(r["found"]),r["site"],r["title"]))
+        if selected_history and self.hist.exists(selected_history[0]):
+            self.hist.selection_set(selected_history[0])
+        count=len(self.rules.get_children())
+        interval=setting(self.db,"interval","15")
+        self.footer.configure(text=f"{count} 项订阅   ·   每 {interval} 分钟检查   ·   最小化后继续运行，关闭窗口即退出")
+
+    def dialog(self,title):
+        win=tk.Toplevel(self.root)
+        win.title(title)
+        win.transient(self.root)
+        win.resizable(False,False)
+        win.grab_set()
+        panel=ttk.Frame(win,padding=20)
+        panel.pack(fill="both",expand=True)
+        return win,panel
+
+    def add_dialog(self):
+        win,p=self.dialog("添加订阅")
+        site=tk.StringVar(value="Pixiv")
+        kind=tk.StringVar(value="作者")
+        ttk.Label(p,text="平台").grid(row=0,column=0,sticky="w")
+        ttk.Label(p,text="追踪方式").grid(row=0,column=1,sticky="w")
+        for col,var,options in [(0,site,("Pixiv","E-Hentai")),(1,kind,("作者","标签组合"))]:
+            ttk.Combobox(p,textvariable=var,values=options,state="readonly",width=20).grid(row=1,column=col,sticky="ew",padx=(0,6),pady=(4,12))
+        hint=ttk.Label(p)
+        hint.grid(row=2,column=0,columnspan=2,sticky="w")
+        entry=ttk.Entry(p,width=52)
+        entry.grid(row=3,column=0,columnspan=2,sticky="ew",pady=6)
+        def hints(*_):
+            hint.configure(text={("Pixiv","作者"):"画师数字 ID 或主页链接",("Pixiv","标签组合"):"用空格分隔标签，例如 风景 夜景",("E-Hentai","作者"):"画师标签名，例如 kantoku",("E-Hentai","标签组合"):"站内搜索条件，例如 parody:touhou$ language:chinese$"}[site.get(),kind.get()])
+        for var in (site,kind):
+            var.trace_add("write",hints)
+        hints()
+        def save():
+            q=entry.get().strip()
+            if not q:
+                return messagebox.showinfo("添加订阅","请输入订阅条件。",parent=win)
+            if site.get()=="Pixiv" and kind.get()=="作者":
+                match=re.fullmatch(r"(?:(?:https?://)?(?:www\.)?pixiv\.net/(?:[a-z]{2}/)?users/)?([0-9]+)/?(?:[?#].*)?",q)
+                if not match:
+                    return messagebox.showinfo("画师 ID","请输入数字 ID 或 Pixiv 画师主页链接。",parent=win)
+                q=match.group(1)
+            try:
+                with self.db:
+                    self.db.execute("INSERT INTO rules(site,kind,query) VALUES(?,?,?)",(site.get(),kind.get(),q))
+            except sqlite3.IntegrityError:
+                return messagebox.showinfo("添加订阅","这项订阅已经存在。",parent=win)
+            win.destroy()
+            self.refresh()
+        ttk.Button(p,text="添加并开始检查",style="Accent.TButton",command=save).grid(row=4,column=0,columnspan=2,sticky="e",pady=(10,0))
+        entry.focus_set()
+        win.bind("<Return>",lambda _:save())
+
+    def settings(self):
+        win,p=self.dialog("检查设置")
+        interval=tk.StringVar(value=setting(self.db,"interval","15"))
+        proxy=tk.StringVar(value=setting(self.db,"proxy",""))
+        for label,var in [("每项订阅的检查间隔（分钟，5–1440）",interval),("HTTP 代理地址（留空使用系统网络）",proxy)]:
+            ttk.Label(p,text=label).pack(anchor="w")
+            ttk.Entry(p,width=46,textvariable=var).pack(fill="x",pady=(4,12))
+        def save():
+            address=proxy.get().strip()
+            if not interval.get().isdigit() or not 5<=int(interval.get())<=1440:
+                return messagebox.showinfo("检查间隔","请输入 5 至 1440 之间的整数。",parent=win)
+            if address and (urlsplit(address).scheme not in ("http","https") or not urlsplit(address).hostname):
+                return messagebox.showinfo("代理地址","请输入包含 http:// 或 https:// 的地址。",parent=win)
+            with self.db:
+                self.db.executemany("INSERT OR REPLACE INTO settings VALUES(?,?)",[("interval",interval.get()),("proxy",address)])
+                self.db.execute("UPDATE rules SET due=last_ok+? WHERE ready=1 AND failures=0",(int(interval.get())*60,))
+            win.destroy()
+            self.refresh()
+        ttk.Button(p,text="保存",command=save).pack(anchor="e")
+
+    def check_selected(self):
+        sel=self.rules.selection()
+        if sel:
+            with self.db:
+                self.db.execute("UPDATE rules SET due=0 WHERE id=?",sel)
+            self.refresh()
+
+    def remove(self):
+        sel=self.rules.selection()
+        if sel and messagebox.askyesno("移除订阅","移除选中的订阅？已收到的更新记录会保留。",parent=self.root):
+            with self.db:
+                self.db.execute("DELETE FROM rules WHERE id=?",sel)
+            self.refresh()
+
+    def open_selected(self):
+        sel=self.hist.selection()
+        if sel:
+            row=self.db.execute("SELECT url FROM history WHERE rowid=?",sel).fetchone()
+            if row:
+                webbrowser.open(row[0])
+
+    def popup(self,title,body):
+        if self.banner and self.banner.winfo_exists():
+            self.banner.destroy()
+        w=tk.Toplevel(self.root)
+        self.banner=w
+        w.overrideredirect(True)
+        w.attributes("-topmost",True)
+        p=tk.Frame(w,bg="#164a50",padx=16,pady=12)
+        p.pack(fill="both",expand=True)
+        tk.Label(p,text=title,background="#164a50",foreground="white",font=("Microsoft YaHei UI",13,"bold")).pack(anchor="w")
+        tk.Label(p,text=body[:170],wraplength=320,justify="left",background="#164a50",foreground="white").pack(anchor="w",pady=6)
+        buttons=ttk.Frame(p)
+        buttons.pack(anchor="e")
+        def show():
+            self.root.deiconify()
+            self.root.lift()
+            self.book.select(1)
+            w.destroy()
+        ttk.Button(buttons,text="查看更新",command=show).pack(side="left")
+        ttk.Button(buttons,text="关闭",command=w.destroy).pack(side="left")
+        w.update_idletasks()
+        w.geometry(f"+{max(0,w.winfo_screenwidth()-w.winfo_width()-24)}+{max(0,w.winfo_screenheight()-w.winfo_height()-72)}")
+        w.after(15000,w.destroy)
+        winsound.PlaySound("SystemNotification", winsound.SND_ALIAS | winsound.SND_ASYNC)
+
+    def tick(self):
+        try:
+            self.poll()
+        finally:
+            self.root.after(800,self.tick)
+
+    def poll(self):
+        now=int(time.time())
+        interval=int(setting(self.db,"interval","15"))*60
+        if self.active is not None:
+            try:
+                items,error=self.results.get_nowait()
+            except queue.Empty:
+                return
+            r=self.db.execute("SELECT * FROM rules WHERE id=?",(self.active,)).fetchone()
+            self.active=None
+            if r:
+                if error:
+                    delay=min(86400,max(900,interval)*2**min(6,r["failures"]))
+                    note=display_error(error)
+                    with self.db:
+                        if isinstance(error,SitePause):
+                            delay=max(delay,error.seconds,3600)
+                            self.db.execute("INSERT OR REPLACE INTO sites VALUES(?,?,?)",(r["site"],now+delay,note))
+                        self.db.execute("UPDATE rules SET status=?,due=?,failures=failures+1 WHERE id=?",
+                                        (f"{note} · {stamp(now+delay)} 再试",now+delay,r["id"]))
+                else:
+                    accept(self.db,r,items,now,interval)
+            self.refresh()
+        pending=self.db.execute("SELECT site,title FROM history WHERE pending=1 ORDER BY found DESC,rowid DESC").fetchall()
+        if pending:
+            self.popup(f"发现 {len(pending)} 件新作品",f'{pending[0]["site"]}  ·  {pending[0]["title"]}')
+            with self.db:
+                self.db.execute("UPDATE history SET pending=0 WHERE pending=1")
+        r=self.db.execute("""SELECT r.* FROM rules r LEFT JOIN sites s ON s.site=r.site
+            WHERE r.due<=? AND COALESCE(s.due,0)<=? ORDER BY r.due,r.id LIMIT 1""",(now,now)).fetchone()
+        if r:
+            self.active=r["id"]
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO sites VALUES(?,?,?)",(r["site"],now+30,""))
+            proxy=setting(self.db,"proxy","")
+            def work():
+                try:
+                    self.results.put((fetch(r["site"],r["kind"],r["query"],proxy),None))
+                except Exception as error:
+                    self.results.put((None,error))
+            threading.Thread(target=work,daemon=True).start()
+            self.refresh()
+
+
+def main():
+    from ctypes import wintypes
+    kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+    kernel.CreateMutexW.argtypes=(wintypes.LPVOID,wintypes.BOOL,wintypes.LPCWSTR)
+    kernel.CreateMutexW.restype=wintypes.HANDLE
+    mutex=kernel.CreateMutexW(None,False,r"Local\ArtWatchDesktop.v1")
+    if ctypes.get_last_error()==183:
+        ctypes.windll.user32.MessageBoxW(None,"ArtWatch 已在运行，请从任务栏打开。","ArtWatch",64)
+        return
+    folder=Path(os.environ["LOCALAPPDATA"])/"ArtWatch"
+    folder.mkdir(exist_ok=True)
+    db=connect(folder/"subscriptions.sqlite")
+    root=tk.Tk()
+    Desktop(root,db)
+    root.mainloop()
+    db.close()
+
+
+if __name__=="__main__":
+    main()
+
