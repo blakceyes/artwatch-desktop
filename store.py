@@ -1,6 +1,10 @@
 import sqlite3
 import json
+from datetime import datetime
 from sources import required_rating
+
+
+AUTO_BATCH_LIMIT = 3
 
 
 def connect(path):
@@ -23,6 +27,13 @@ def connect(path):
             anchor TEXT, head TEXT DEFAULT '[]', cursor TEXT DEFAULT '', warning TEXT DEFAULT '',
             PRIMARY KEY(rule,stream));
     """)
+    columns = {row['name'] for row in db.execute('PRAGMA table_info(scans)')}
+    with db:
+        if 'batch_count' not in columns:
+            db.execute('ALTER TABLE scans ADD COLUMN batch_count INTEGER NOT NULL DEFAULT 0')
+        if 'anchor_time' not in columns:
+            db.execute('ALTER TABLE scans ADD COLUMN anchor_time REAL')
+            db.execute('ALTER TABLE scans ADD COLUMN head_time REAL')
     if not setting(db,"pixiv_rating_fix",""):
         with db:
             candidates = db.execute("SELECT id,query FROM rules WHERE site='Pixiv' AND kind='标签组合'").fetchall()
@@ -51,7 +62,7 @@ def next_scan(db, rule, app_api=False, stream=None):
     return db.execute("SELECT * FROM scans WHERE rule=? ORDER BY due,stream LIMIT 1",(rule["id"],)).fetchone()
 
 
-def accept(db, rule, scan, page, now, interval):
+def accept(db, rule, scan, page, now, interval, *, manual=False):
     items = page.items
     keys = [item[0] for item in items]
     anchor = json.loads(scan["anchor"]) if scan["anchor"] is not None else None
@@ -59,10 +70,16 @@ def accept(db, rule, scan, page, now, interval):
     if legacy:
         anchor = [r[0] for r in db.execute("SELECT work FROM seen WHERE rule=?",(rule["id"],))]
     overlap = set(anchor or ()).intersection(keys)
-    more = bool(anchor is not None and not overlap and page.cursor)
+    dates = page.published or {}
+    ordered = bool(keys) and all(k in dates for k in keys) and all(dates[a]>=dates[b] for a,b in zip(keys,keys[1:]))
+    # Older than every item on the previous head: the overlap may have been removed or retagged.
+    cutoff = scan["anchor_time"]
+    past = ordered and cutoff is not None and dates[keys[-1]] < cutoff
+    more = bool(anchor is not None and not overlap and not past and page.cursor)
     if more and scan["cursor"] == page.cursor:
         raise ValueError("站点返回重复翻页位置")
     head = scan["head"] if scan["cursor"] else json.dumps(keys)
+    head_time = scan["head_time"] if scan["cursor"] else (dates[keys[-1]] if ordered else None)
     warning = "达到站点翻页上限，部分更新可能缺失" if anchor is not None and not overlap and page.limited else ""
     boundary = max((i for i,k in enumerate(keys) if k in overlap), default=len(items))
     count = 0
@@ -70,6 +87,8 @@ def accept(db, rule, scan, page, now, interval):
         for index,(work, title, url) in enumerate(items):
             inserted = db.execute("INSERT OR IGNORE INTO seen VALUES(?,?)", (rule["id"],work)).rowcount
             announce = anchor is not None and (index <= boundary or rule["kind"]=="作者" and rule["site"]=="Pixiv")
+            if cutoff is not None and work in dates and dates[work] < cutoff:
+                announce = False
             if legacy and work.startswith("n:"):
                 announce = False
             if inserted and announce:
@@ -79,15 +98,21 @@ def accept(db, rule, scan, page, now, interval):
                     continue
                 count += db.execute("INSERT OR IGNORE INTO history(site,work,title,url,found) VALUES(?,?,?,?,?)",
                                     (rule["site"],work,title,url,now)).rowcount
-        due = now if more else now + interval
-        db.execute("""UPDATE scans SET anchor=?,head=?,cursor=?,due=?,warning=? WHERE rule=? AND stream=?""",
-                   (json.dumps(anchor) if more else head,head,page.cursor if more else "",due,warning,rule["id"],scan["stream"]))
+        batches = scan["batch_count"] + 1
+        deferred = more and not manual and batches >= AUTO_BATCH_LIMIT
+        due = now if more and not deferred else now + interval
+        label = {"novels":"小说", "artworks":"插画漫画", "manga":"漫画"}.get(scan["stream"],"作品")
+        if deferred:
+            resume = datetime.fromtimestamp(due).strftime("%H:%M")
+            warning = f"{label}补查进度已保存 · {resume} 继续"
+        db.execute("""UPDATE scans SET anchor=?,head=?,cursor=?,due=?,warning=?,batch_count=?,anchor_time=?,head_time=? WHERE rule=? AND stream=?""",
+                   (json.dumps(anchor) if more else head,head,page.cursor if more else "",due,warning,
+                    batches if more and not deferred else 0,cutoff if more else head_time,head_time,rule["id"],scan["stream"]))
         earliest,ready = db.execute("SELECT MIN(due),MIN(anchor IS NOT NULL) FROM scans WHERE rule=?",(rule["id"],)).fetchone()
-        label = {"novels":"小说", "artworks":"插画漫画"}.get(scan["stream"],"作品")
         if anchor is None:
             status = f"{label}首次检查 · 已记住 {len(items)} 件"
         else:
-            status = "正在补查后续页面" if more else f"{label}本页新增 {count} 件 · 读到 {len(items)} 件"
+            status = f"{label}已查 {batches} 批 · 本批新增 {count} 件" if more else f"{label}本页新增 {count} 件 · 读到 {len(items)} 件"
         alerts = db.execute("SELECT warning FROM scans WHERE rule=? AND warning<>'' LIMIT 1",(rule["id"],)).fetchone()
         db.execute("UPDATE rules SET ready=?,last_ok=?,due=?,status=?,failures=0 WHERE id=?",
                    (ready,now if not more else rule["last_ok"],earliest,alerts[0] if alerts else status,rule["id"]))

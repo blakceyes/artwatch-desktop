@@ -14,7 +14,7 @@ class BackgroundLogin(unittest.TestCase):
         page=app_page("标签组合","R-18","novels","","","42")
         self.assertNotIn("--rating",run.call_args.args[0])
         self.assertEqual([item[0] for item in page.items],["n:11"])
-        self.assertEqual(page.cursor,"2")
+        self.assertEqual(page.cursor,"120/2")
 
     @patch("pixiv_oauth.get_environ_proxies")
     def test_login_and_checks_share_windows_proxy(self, system):

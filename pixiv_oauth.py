@@ -3,6 +3,7 @@ import json
 import re
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 from requests.utils import get_environ_proxies, select_proxy
 
@@ -94,8 +95,13 @@ def app_page(kind, query, stream, cursor, proxy, uid):
     if str(account.get("user_id")) != uid:
         raise ValueError("当前 Pixiv 账号与订阅连接不一致，请重新连接")
     novels = stream == "novels"
-    number = int(cursor or 1)
-    args = ["--page", str(number), "--limit", "30"]
+    # Numeric cursors from older releases index 30-item pages. A new cycle
+    # carries its batch size so offsets stay consistent across upgrades.
+    if "/" in cursor:
+        size, number = map(int, cursor.split("/"))
+    else:
+        size, number = (30, int(cursor)) if cursor else (120, 1)
+    args = ["--page", str(number), "--limit", str(size)]
     rating = required_rating(query) if kind != "作者" else None
     if kind == "作者":
         if not novels:
@@ -109,18 +115,26 @@ def app_page(kind, query, stream, cursor, proxy, uid):
         args.extend(["--", query])
     data = run(args, proxy)
     items = []
+    published = {}
     for row in data["records"]:
         if rating and str(row.get("x_restrict")) != str(rating):
             continue
         ident = str(int(row["id"]))
         prefix = "novel/show.php?id=" if novels else "artworks/"
-        items.append((("n:" if novels else "") + ident, row.get("title") or "#" + ident,
-                      "https://www.pixiv.net/" + prefix + ident))
+        key = ("n:" if novels else "") + ident
+        items.append((key, row.get("title") or "#" + ident, "https://www.pixiv.net/" + prefix + ident))
+        if row.get("published_at"):
+            try:
+                dt = datetime.fromisoformat(row["published_at"])
+                if dt.tzinfo:
+                    published[key] = dt.timestamp()
+            except ValueError:
+                pass
     pagination = data["pagination"]
     following = ""
     if pagination["has_more"]:
         next_page = int(pagination["next_page"])
         if next_page <= number:
             raise ValueError("Pixiv 返回了重复的分页位置")
-        following = str(next_page)
-    return Page(items, following)
+        following = f"{size}/{next_page}"
+    return Page(items, following, published=published)

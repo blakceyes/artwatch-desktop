@@ -90,6 +90,7 @@ class Page:
     items: list
     cursor: str = ""
     limited: bool = False
+    published: dict | None = None
 
 
 def required_rating(query):

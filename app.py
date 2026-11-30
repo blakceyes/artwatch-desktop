@@ -427,8 +427,8 @@ class Desktop:
                                         (f"{note} · {stamp(now+delay)} 再试",now+delay,r["id"]))
                 else:
                     try:
-                        added=accept(self.db,r,self.scan,items,now,interval)
                         check=self.manual.get(r["id"])
+                        added=accept(self.db,r,self.scan,items,now,interval,manual=check is not None)
                         if check:
                             check.added+=added
                             stream=self.scan["stream"]

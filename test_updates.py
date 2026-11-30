@@ -103,6 +103,38 @@ class UpdateFlow(unittest.TestCase):
 
 
 class GalleryScan(unittest.TestCase):
+    def test_automatic_backfill_yields_and_resumes_after_restart(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/"test.sqlite"
+            db=connect(path)
+            db.execute("INSERT INTO rules(site,kind,query) VALUES('E-Hentai','作者','demo')")
+            def step(ident,cursor,now):
+                r=db.execute("SELECT * FROM rules").fetchone()
+                accept(db,r,next_scan(db,r),Page([(ident,ident,'')],cursor),now,900)
+            step("1","next",1000)
+            step("5","a",1900)
+            step("4","b",1930)
+            step("3","c",1960)
+            db.close()
+            db=connect(path)
+            try:
+                self.assertEqual(db.execute("SELECT due,cursor,batch_count FROM scans").fetchone()[:],(2860,"c",0))
+                self.assertIn("进度已保存",db.execute("SELECT status FROM rules").fetchone()[0])
+                step("1","d",2860)
+                self.assertEqual(db.execute("SELECT cursor,due FROM scans").fetchone()[:],("",3760))
+            finally:
+                db.close()
+
+    def test_missing_anchor_stops_at_previous_publication_window(self):
+        db=connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("INSERT INTO rules(site,kind,query) VALUES('Pixiv','作者','11')")
+        for work,minute in [("10",100),("9",90)]:
+            r=db.execute("SELECT * FROM rules").fetchone()
+            accept(db,r,next_scan(db,r),Page([(work,work,'')],"next",published={work:minute}),minute+1000,900)
+        self.assertEqual(db.execute("SELECT cursor FROM scans").fetchone()[0],"")
+        self.assertEqual(db.execute("SELECT count(*) FROM history").fetchone()[0],0)
+
     def test_resume_and_deduplicate_across_galleries(self):
         db=connect(":memory:")
         self.addCleanup(db.close)
