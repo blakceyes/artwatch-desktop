@@ -19,6 +19,7 @@ from sources import SitePause, fetch
 from store import accept, connect, next_scan, setting
 from accounts import FIELDS, cookie_header, protect, reveal
 from web_login import LOGIN, sign_in
+import pixiv_oauth
 
 
 def stamp(value):
@@ -38,6 +39,7 @@ class Desktop:
         self.root, self.db = root, db
         self.results = queue.Queue()
         self.active = None
+        self.discard_active = False
         self.scan = None
         self.banner = None
         root.title("ArtWatch · 作品订阅")
@@ -189,11 +191,14 @@ class Desktop:
         for site in FIELDS:
             row=ttk.Frame(p)
             row.pack(fill="x",pady=2)
-            stored=bool(setting(self.db,"account:"+site,""))
+            stored=bool(setting(self.db,"account:"+site,"") or (site=="Pixiv" and setting(self.db,pixiv_oauth.SESSION_KEY,"")))
             status[site]=tk.StringVar(value=site+(" · 已保存" if stored else " · 未登录"))
             ttk.Label(row,textvariable=status[site],width=23).pack(side="left")
-            ttk.Button(row,text="默认浏览器打开官网",command=lambda s=site:self.open_login_site(win,s)).pack(side="left")
-            ttk.Button(row,text="独立 Edge 登录",command=lambda s=site:self.browser_login(win,s,proxy.get().strip(),status[s],deletions[s])).pack(side="left")
+            if site=="Pixiv":
+                ttk.Button(row,text="默认浏览器登录 Pixiv",command=lambda:self.browser_login(win,"Pixiv",proxy.get().strip(),status["Pixiv"],deletions["Pixiv"],oauth=True)).pack(side="left")
+            else:
+                ttk.Button(row,text="默认浏览器打开官网",command=lambda s=site:self.open_login_site(win,s)).pack(side="left")
+                ttk.Button(row,text="独立 Edge 登录",command=lambda s=site:self.browser_login(win,s,proxy.get().strip(),status[s],deletions[s])).pack(side="left")
             field=ttk.Frame(advanced)
             field.pack(fill="x",pady=2)
             ttk.Label(field,text=site,width=13).pack(side="left")
@@ -201,7 +206,7 @@ class Desktop:
             entries[site].pack(side="left")
             deletions[site]=tk.BooleanVar()
             ttk.Checkbutton(row,text="清除",variable=deletions[site]).pack(side="left")
-        ttk.Label(p,text="使用默认浏览器登录后，后台订阅仍需导入站点 Cookie。").pack(anchor="w",pady=(6,0))
+        ttk.Label(p,text="Pixiv 授权完成后可关闭浏览器，作品订阅由 ArtWatch 继续检查。").pack(anchor="w",pady=(6,0))
         def toggle_manual():
             if advanced.winfo_manager():
                 advanced.pack_forget()
@@ -229,6 +234,9 @@ class Desktop:
                 self.db.execute("UPDATE scans SET due=MIN(due,?) WHERE cursor=''",(int(time.time())+int(interval.get())*60,))
                 self.db.execute("UPDATE rules SET due=MIN(due,?) WHERE failures=0",(int(time.time())+int(interval.get())*60,))
                 for site,value in changes.items():
+                    if site=="Pixiv" and setting(self.db,pixiv_oauth.SESSION_KEY,""):
+                        self.db.execute("DELETE FROM settings WHERE key=?",(pixiv_oauth.SESSION_KEY,))
+                        self.reset_pixiv_scans()
                     self.db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)",("account:"+site,value))
                     self.db.execute("UPDATE rules SET due=0 WHERE site=?",(site,))
             win.destroy()
@@ -242,14 +250,21 @@ class Desktop:
         except OSError:
             messagebox.showerror("打开官网","Windows 无法打开登录页，请检查 HTTPS 的默认浏览器设置。",parent=parent)
 
-    def browser_login(self,parent,site,proxy,status,clear):
+    def reset_pixiv_scans(self):
+        self.db.execute("DELETE FROM scans WHERE rule IN (SELECT id FROM rules WHERE site='Pixiv')")
+        self.db.execute("UPDATE rules SET ready=0,due=0,failures=0,status='等待新账号首次检查' WHERE site='Pixiv'")
+        if self.db.execute("SELECT 1 FROM rules WHERE id=? AND site='Pixiv'",(self.active,)).fetchone():
+            self.discard_active=True
+
+    def browser_login(self,parent,site,proxy,status,clear,oauth=False):
         if proxy and (urlsplit(proxy).scheme not in ("http","https") or not urlsplit(proxy).hostname):
             return messagebox.showinfo("代理地址","请先填写有效的 HTTP 代理地址。",parent=parent)
         win=tk.Toplevel(parent)
         win.title(f"{site} 网页登录")
         win.transient(parent)
         win.grab_set()
-        ttk.Label(win,text="请在新打开的 Edge 窗口完成站点登录。验证成功后会自动保存。",padding=18).pack()
+        prompt="请在默认浏览器登录。浏览器询问是否打开 pixiv 时，请选择打开。" if oauth else "请在新打开的 Edge 窗口完成站点登录。验证成功后会自动保存。"
+        ttk.Label(win,text=prompt,padding=18).pack()
         cancel=threading.Event()
         results=queue.Queue()
         def close():
@@ -261,7 +276,8 @@ class Desktop:
         ttk.Button(win,text="取消",command=close).pack(pady=(0,12))
         def worker():
             try:
-                results.put((sign_in(site,proxy,cancel),None))
+                encrypted=pixiv_oauth.authorize(proxy,cancel) if oauth else sign_in(site,proxy,cancel)
+                results.put((encrypted,None))
             except ValueError as error:
                 results.put((None,str(error)))
             except Exception:
@@ -277,7 +293,10 @@ class Desktop:
                 return messagebox.showinfo("网页登录",error,parent=parent)
             if encrypted:
                 with self.db:
-                    self.db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)",("account:"+site,encrypted))
+                    if oauth or site=="Pixiv" and setting(self.db,pixiv_oauth.SESSION_KEY,""):
+                        self.reset_pixiv_scans()
+                        self.db.execute("DELETE FROM settings WHERE key=?",(pixiv_oauth.SESSION_KEY,))
+                    self.db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)",(pixiv_oauth.SESSION_KEY if oauth else "account:"+site,encrypted))
                     self.db.execute("UPDATE rules SET due=0 WHERE site=?",(site,))
                 clear.set(False)
                 status.set(site+" · 已验证")
@@ -348,6 +367,9 @@ class Desktop:
                 return
             r=self.db.execute("SELECT * FROM rules WHERE id=?",(self.active,)).fetchone()
             self.active=None
+            if self.discard_active:
+                r=None
+                self.discard_active=False
             if r:
                 if error:
                     delay=min(86400,max(900,interval)*2**min(6,r["failures"]))
@@ -377,12 +399,17 @@ class Desktop:
             with self.db:
                 self.db.execute("INSERT OR REPLACE INTO sites VALUES(?,?,?)",(r["site"],now+30,""))
             proxy=setting(self.db,"proxy","")
-            self.scan=next_scan(self.db,r)
+            token=setting(self.db,pixiv_oauth.SESSION_KEY,"") if r["site"]=="Pixiv" else ""
+            self.scan=next_scan(self.db,r,app_api=bool(token))
             scan=self.scan
             account=setting(self.db,"account:"+r["site"],"")
             def work():
                 try:
-                    self.results.put((fetch(r["site"],r["kind"],r["query"],proxy,scan["stream"],scan["cursor"],reveal(account)),None))
+                    if token:
+                        page=pixiv_oauth.app_page(r["kind"],r["query"],scan["stream"],scan["cursor"],proxy,token)
+                    else:
+                        page=fetch(r["site"],r["kind"],r["query"],proxy,scan["stream"],scan["cursor"],reveal(account))
+                    self.results.put((page,None))
                 except Exception as error:
                     self.results.put((None,error))
             threading.Thread(target=work,daemon=True).start()

@@ -34,8 +34,10 @@ def connect(path):
     return db
 
 
-def next_scan(db, rule):
+def next_scan(db, rule, app_api=False):
     streams = ("artworks","novels") if rule["site"]=="Pixiv" and rule["kind"]=="标签组合" else ("main",)
+    if app_api and rule["kind"]=="作者":
+        streams=("artworks","manga","novels")
     with db:
         for stream in streams:
             db.execute("INSERT OR IGNORE INTO scans(rule,stream) VALUES(?,?)",(rule["id"],stream))

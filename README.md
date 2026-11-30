@@ -8,9 +8,15 @@ Windows 上的个人作品更新提醒。打开 ArtWatch.exe，选择「添加�
 
 E-Hentai 和 ExHentai 都支持作者、标签组合和「全部新作」。平台选择「E-Hentai + ExHentai」可一次添加两边的订阅。相同画廊编号只提醒一次。Pixiv 的作者和标签订阅包含插画、漫画和小说。范围取决于账号权限、站内显示设置，以及站点实际返回的结果。
 
-在「设置」点击「默认浏览器打开官网」，Windows 会使用默认浏览器打开站点登录页。通过 Google 登录 Pixiv 可使用这个入口。后台订阅需要在「手动输入 Cookie」中导入站点登录信息并保存。也可选择「独立 Edge 登录」，在单独的临时窗口完成登录后由 ArtWatch 自动验证并保存。画廊使用 E-Hentai 论坛账号，ExHentai 单独验证访问权限。登录信息使用 Windows DPAPI 加密。
+Pixiv 登录入口在「设置 → 默认浏览器登录 Pixiv」。完成官网登录后，在浏览器询问是否打开 pixiv 时确认。回到 ArtWatch 显示「已验证」后即可关闭浏览器。应用附带 pixiv-cli v1.5.0，使用它接收本次授权回调、管理本机账号并查询作品。系统将使用当前用户的 pixiv: 链接处理程序。若已使用独立 pixiv-cli，两者共用本机账号，新登录的账号会成为其默认账号。ArtWatch 的「清除」解除本应用的连接。本机账号由 pixiv-cli 管理。
+
+E-Hentai 与 ExHentai 继续使用各自的网页登录设置。
 
 首次检查从当时的最新结果开始。后续搜索跨页时，程序逐页检查，直到遇到上次检查的作品或到达搜索末页。翻页位置随结果一起保存，重启可继续。Pixiv 限制可访问的搜索页数，若翻到上限仍没找到上次的位置，订阅状态会提示可能缺失。已删除、未公开以及同一编号的旧作编辑均不属于新作提醒。
+
+## 分发 Windows 版
+
+完整解压 ArtWatch-Windows-x64.zip 后打开 ArtWatch.exe，保留同目录的 tools 文件夹。压缩包包含 Pixiv 登录组件及其 MIT 许可证。
 
 ## 从源码运行
 
@@ -18,6 +24,8 @@ E-Hentai 和 ExHentai 都支持作者、标签组合和「全部新作」。平�
 
 ```powershell
 python -m pip install -r requirements.txt
+python -m pip install pyinstaller
+.\package_windows.ps1
 python app.py
 ```
 
@@ -25,7 +33,7 @@ python app.py
 
 ```powershell
 python -m pip install pyinstaller
-python -m PyInstaller --onefile --windowed --name ArtWatch app.py
+.\package_windows.ps1
 ```
 
 生成的可执行文件位于 dist 目录。
