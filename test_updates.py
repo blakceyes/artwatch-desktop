@@ -209,18 +209,46 @@ class UpdateFlow(unittest.TestCase):
 
 
 class GalleryScan(unittest.TestCase):
+    def test_blank_saved_session_renews_only_after_fresh_gallery_verified(self):
+        from unittest.mock import MagicMock
+        from requests import Response
+        import gallery_session as g
+        blank=Response()
+        blank.status_code=200
+        blank._content=b''
+        gallery=Response()
+        gallery.status_code=200
+        gallery._content=b'<a class="glink">Example</a>'
+        for granted in (False,True):
+            context=MagicMock()
+            context.cookies.return_value=[{'name':n,'value':'fixture'} for n in ('ipb_member_id','ipb_pass_hash')]
+            fresh=context.browser.new_context.return_value
+            issued={'name':'igneous','domain':'.exhentai.org','value':'fixture'}
+            fresh.cookies.return_value=[issued]
+            pages=[blank,gallery,gallery] if granted else [blank,blank]
+            with patch.object(g,'navigate',side_effect=pages) as navigate:
+                status=g.verify_profile_ex(context,'')
+            fresh.close.assert_called_once()
+            if granted:
+                self.assertEqual(status,'已验证')
+                context.add_cookies.assert_called_with([issued])
+                self.assertIs(navigate.call_args.args[0],context)
+            else:
+                self.assertEqual(status,'里站返回空白页')
+                self.assertEqual(context.add_cookies.call_count,1)
+
     def test_shared_gallery_account_states(self):
         from accounts import protect
         import gallery_session as g
         from requests import Response
         login=protect(g.PREFIX+'a'*32)
-        with patch.object(g,'read_page') as read:
+        with patch.object(g,'background') as background, patch.object(g,'navigate') as read:
             response=Response()
             response.status_code=200
             response._content=b'<a class="glink">gallery</a>'
             read.return_value=response
             self.assertEqual(g.verify_ex_account(login,''),('已验证',login))
-            read.assert_called_once_with(g.PREFIX+'a'*32,'ExHentai',g.CHECK['ExHentai'],'')
+            read.assert_called_once_with(background.return_value.__enter__.return_value,g.CHECK['ExHentai'])
             response._content=b'<html></html>'
             self.assertEqual(g.verify_ex_account(login,''),('里站返回空白页',None))
             response._content=b'<input name="f_search">No hits found'

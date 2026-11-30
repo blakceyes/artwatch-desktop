@@ -96,12 +96,14 @@ def navigate(context,url):
         page.close()
 
 
-def share_gallery_login(context):
+def share_gallery_login(context,target=None):
     identity={c['name']:c for c in context.cookies(CHECK['E-Hentai'])
               if c['name'] in ('ipb_member_id','ipb_pass_hash') and c['value']}
     if len(identity)==2:
-        context.add_cookies([dict(name=c['name'],value=c['value'],url=CHECK['ExHentai'],
+        (target or context).add_cookies([dict(name=c['name'],value=c['value'],url=CHECK['ExHentai'],
                                   httpOnly=True,secure=True) for c in identity.values()])
+        return True
+    return False
 
 
 def ex_status(response):
@@ -124,10 +126,33 @@ def ex_status(response):
     return '未识别里站页面'
 
 
+def verify_profile_ex(context,proxy):
+    url=CHECK['ExHentai']
+    authenticated=share_gallery_login(context)
+    status=ex_status(navigate(context,url))
+    if status!='里站返回空白页' or not authenticated:
+        return status
+    # Ask the site to issue its own gallery session in an isolated context.
+    # Keep the saved profile intact unless the new session can read a gallery list.
+    fresh=context.browser.new_context(proxy={'server':proxy} if proxy else None)
+    try:
+        share_gallery_login(context,fresh)
+        status=ex_status(navigate(fresh,url))
+        if status!='已验证':
+            return status
+        issued=[cookie for cookie in fresh.cookies(url)
+                if cookie['name']=='igneous' and cookie['domain'].lstrip('.')=='exhentai.org']
+        if issued:
+            context.add_cookies(issued)
+        return ex_status(navigate(context,url))
+    finally:
+        fresh.close()
+
+
 def check_ex(reference,proxy):
     try:
-        response=read_page(reference,'ExHentai',CHECK['ExHentai'],proxy)
-        return ex_status(response)
+        with background(directory(reference.removeprefix(PREFIX)),proxy) as context:
+            return verify_profile_ex(context,proxy)
     except TimeoutError:
         return '待验证（连接超时）'
     except Exception:
