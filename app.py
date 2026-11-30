@@ -20,7 +20,7 @@ import requests
 from sources import SitePause, fetch
 from store import accept, connect, next_scan, scan_streams, schedule_round, setting
 from accounts import FIELDS, cookie_header, protect, reveal
-from web_login import LOGIN, sign_in
+import gallery_session
 import pixiv_oauth
 from tag_editor import TagEditor
 from history_details import HistoryDetails
@@ -239,8 +239,7 @@ class Desktop:
             if site=="Pixiv":
                 ttk.Button(row,text="默认浏览器登录 Pixiv",command=lambda:self.browser_login(win,"Pixiv",proxy.get().strip(),status["Pixiv"],deletions["Pixiv"],oauth=True)).pack(side="left")
             else:
-                ttk.Button(row,text="默认浏览器打开官网",command=lambda s=site:self.open_login_site(win,s)).pack(side="left")
-                ttk.Button(row,text="独立 Edge 登录",command=lambda s=site:self.browser_login(win,s,proxy.get().strip(),status[s],deletions[s])).pack(side="left")
+                ttk.Button(row,text="默认浏览器登录",command=lambda s=site:self.browser_login(win,s,proxy.get().strip(),status[s],deletions[s])).pack(side="left")
             field=ttk.Frame(advanced)
             field.pack(fill="x",pady=2)
             ttk.Label(field,text=site,width=13).pack(side="left")
@@ -274,26 +273,33 @@ class Desktop:
             except (ValueError, TypeError) as error:
                 return messagebox.showinfo("登录信息",str(error),parent=win)
             previous_interval=setting(self.db,"interval","15")
+            old_profiles=[]
             with self.db:
                 self.db.executemany("INSERT OR REPLACE INTO settings VALUES(?,?)",[("interval",str(minutes)),("proxy",address)])
                 if int(previous_interval)!=minutes and int(setting(self.db,"auto_next","0"))>0:
                     self.db.execute("UPDATE settings SET value=? WHERE key='auto_next'",(str(int(time.time())+minutes*60),))
                 for site,value in changes.items():
+                    if site in gallery_session.CHECK:
+                        old_profiles.append(setting(self.db,"account:"+site,""))
                     if site=="Pixiv" and setting(self.db,pixiv_oauth.SESSION_KEY,""):
                         self.db.execute("DELETE FROM settings WHERE key=?",(pixiv_oauth.SESSION_KEY,))
                         self.reset_pixiv_scans()
                     self.db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)",("account:"+site,value))
                     self.db.execute("UPDATE rules SET due=0 WHERE site=?",(site,))
+            for previous in old_profiles:
+                self.retire_gallery_profile(previous)
             win.destroy()
             self.refresh()
         save_button=ttk.Button(p,text="保存",command=save)
         save_button.pack(anchor="e")
 
-    def open_login_site(self,parent,site):
+    def retire_gallery_profile(self,encrypted):
         try:
-            os.startfile(LOGIN[site])
-        except OSError:
-            messagebox.showerror("打开官网","Windows 无法打开登录页，请检查 HTTPS 的默认浏览器设置。",parent=parent)
+            reference=reveal(encrypted)
+        except ValueError:
+            return
+        if reference.startswith(gallery_session.PREFIX):
+            threading.Thread(target=gallery_session.discard,args=(reference,),daemon=True).start()
 
     def reset_pixiv_scans(self):
         self.db.execute("DELETE FROM auto_work WHERE rule IN (SELECT id FROM rules WHERE site='Pixiv')")
@@ -312,7 +318,7 @@ class Desktop:
         win.transient(parent)
         win.grab_set()
         prompt=("请在默认浏览器完成 Pixiv 登录。\n若浏览器显示「表单不安全」，请返回并取消本次登录。"
-                if oauth else "请在新打开的 Edge 窗口完成站点登录。验证成功后会自动保存。")
+                if oauth else f"请在专用窗口登录并保持登录，确认能打开 {site}。\n然后关闭整个专用窗口，ArtWatch 会在后台验证并保存。")
         ttk.Label(win,text=prompt,padding=18).pack()
         cancel=threading.Event()
         results=queue.Queue()
@@ -325,7 +331,10 @@ class Desktop:
         ttk.Button(win,text="取消",command=close).pack(pady=(0,12))
         def worker():
             try:
-                encrypted=pixiv_oauth.authorize(proxy,cancel) if oauth else sign_in(site,proxy,cancel)
+                encrypted=pixiv_oauth.authorize(proxy,cancel) if oauth else gallery_session.login(site,proxy,cancel)
+                if cancel.is_set() and encrypted and not oauth:
+                    self.retire_gallery_profile(encrypted)
+                    return
                 results.put((encrypted,None))
             except ValueError as error:
                 results.put((None,str(error)))
@@ -341,12 +350,15 @@ class Desktop:
             if error:
                 return messagebox.showinfo("网页登录",error,parent=parent)
             if encrypted:
+                previous=setting(self.db,"account:"+site,"")
                 with self.db:
                     if oauth or site=="Pixiv" and setting(self.db,pixiv_oauth.SESSION_KEY,""):
                         self.reset_pixiv_scans()
                         self.db.execute("DELETE FROM settings WHERE key=?",(pixiv_oauth.SESSION_KEY,))
                     self.db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)",(pixiv_oauth.SESSION_KEY if oauth else "account:"+site,encrypted))
                     self.db.execute("UPDATE rules SET due=0 WHERE site=?",(site,))
+                if not oauth:
+                    self.retire_gallery_profile(previous)
                 clear.set(False)
                 status.set(site+" · 已验证")
                 self.refresh()

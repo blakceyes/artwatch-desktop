@@ -209,6 +209,30 @@ class UpdateFlow(unittest.TestCase):
 
 
 class GalleryScan(unittest.TestCase):
+    @patch('gallery_session.read_page')
+    @patch('sources.requests.get')
+    def test_private_profile_handles_both_gallery_lists_and_details(self,ordinary,reader):
+        from gallery_session import PREFIX, verified
+        from sources import detail_request
+        from requests import Response
+        ref=PREFIX+'a'*32
+        response=Response()
+        response.status_code=200
+        reader.return_value=response
+        for site,host in [('E-Hentai','e-hentai.org'),('ExHentai','exhentai.org')]:
+            url='https://'+host+'/g/112/abc/'
+            response._content=f'<a href="{url}"><span class="glink">demo</span></a>'.encode()
+            result=fetch(site,'全部新作','','','main','',ref)
+            self.assertEqual(result.items[0][2],url)
+            self.assertEqual(reader.call_args.args[:2],(ref,site))
+            response._content=b'<div id="gdd">Length: 12 pages</div><div id="taglist"></div>'
+            self.assertEqual(detail_request(site,'112',url,'',ref)['pages'],12)
+        response._content=b'<img src="blank.gif">'
+        self.assertFalse(verified('ExHentai',response))
+        response._content=b'<form><input type="password"></form>'
+        self.assertFalse(verified('E-Hentai',response))
+        ordinary.assert_not_called()
+
     def test_automatic_backfill_yields_and_resumes_after_restart(self):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/"test.sqlite"

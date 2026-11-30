@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from urllib.parse import parse_qs, quote, urlsplit
 
 import requests
+import gallery_session
 from bs4 import BeautifulSoup
 
 
@@ -130,7 +131,10 @@ def detail_request(site, work, url, proxy, cookie):
     base={"E-Hentai":"https://e-hentai.org", "ExHentai":"https://exhentai.org"}[site]
     if not re.fullmatch(re.escape(base)+r"/g/"+re.escape(work)+r"/[0-9a-fA-F]+/?",url):
         raise ValueError("画廊地址无效")
-    response=requests.get(url,**opts)
+    if cookie.startswith(gallery_session.PREFIX):
+        response=gallery_session.read_page(cookie,site,url,proxy)
+    else:
+        response=requests.get(url,**opts)
     response.raise_for_status()
     soup=BeautifulSoup(response.content,"html.parser")
     if not soup.select_one("#gdd") or not soup.select_one("#taglist"):
@@ -186,8 +190,11 @@ def fetch(site, kind, query, proxy, stream, cursor, cookie):
     headers = {"Referer": base + "/", "User-Agent": "ArtWatch/0.2 (personal update notifier)"}
     if cookie:
         headers["Cookie"] = cookie
-    response = requests.get(url, params=params, headers=headers, allow_redirects=False,
-                            proxies={"https": proxy} if proxy else None, timeout=(8, 16))
+    if site!="Pixiv" and cookie.startswith(gallery_session.PREFIX):
+        response=gallery_session.read_page(cookie,site,url,proxy,params)
+    else:
+        response = requests.get(url, params=params, headers=headers, allow_redirects=False,
+                                proxies={"https": proxy} if proxy else None, timeout=(8, 16))
     if response.is_redirect or response.status_code == 401:
         raise ValueError("站点要求重新登录，请更新登录信息")
     if response.status_code in (403, 429, 503):
