@@ -10,6 +10,30 @@ from store import accept, connect, next_scan
 
 
 class UpdateFlow(unittest.TestCase):
+    def test_manual_check_priority_cooldown_and_repeat_clicks(self):
+        db=connect(":memory:")
+        root=tk.Tk()
+        self.addCleanup(db.close)
+        self.addCleanup(root.destroy)
+        db.executemany("INSERT INTO rules(site,kind,query) VALUES('Pixiv','作者',?)",[("11",),("22",)])
+        db.execute("INSERT INTO sites VALUES('Pixiv',1010,'')")
+        ui=Desktop(root,db)
+        ui.rules.selection_set("2")
+        with patch("app.time.time",return_value=1000), patch("app.threading.Thread") as worker:
+            ui.check_selected()
+            ui.check_selected()
+            self.assertIn("10 秒",ui.rules.set("2","检查状态"))
+            worker.assert_not_called()
+        with patch("app.time.time",return_value=1010), patch("app.threading.Thread") as worker:
+            ui.poll()
+            ui.check_selected()
+            self.assertEqual(ui.active,2)
+            self.assertEqual(ui.rules.set("2","检查状态"),"正在检查…")
+            worker.return_value.start.assert_called_once()
+            ui.results.put((Page([]),None))
+            ui.poll()
+            self.assertFalse(ui.manual)
+
     def test_baseline_update_dedup_and_site_pause(self):
         with tempfile.TemporaryDirectory() as folder:
             db=connect(Path(folder)/"test.sqlite")

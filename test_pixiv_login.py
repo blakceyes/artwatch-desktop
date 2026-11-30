@@ -7,6 +7,15 @@ from store import accept, connect, next_scan
 
 
 class BackgroundLogin(unittest.TestCase):
+    @patch("pixiv_oauth.run")
+    def test_novel_rating_checked_locally(self, run):
+        run.side_effect=[{"user_id":42},{"records":[{"id":10,"x_restrict":0},{"id":11,"x_restrict":1}],
+                                         "pagination":{"has_more":True,"next_page":2}}]
+        page=app_page("标签组合","R-18","novels","","","42")
+        self.assertNotIn("--rating",run.call_args.args[0])
+        self.assertEqual([item[0] for item in page.items],["n:11"])
+        self.assertEqual(page.cursor,"2")
+
     @patch("pixiv_oauth.get_environ_proxies")
     def test_login_and_checks_share_windows_proxy(self, system):
         from pixiv_oauth import network_proxy

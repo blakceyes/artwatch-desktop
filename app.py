@@ -38,6 +38,7 @@ class Desktop:
     def __init__(self, root, db):
         self.root, self.db = root, db
         self.results = queue.Queue()
+        self.manual = {}
         self.active = None
         self.discard_active = False
         self.scan = None
@@ -307,17 +308,39 @@ class Desktop:
 
     def check_selected(self):
         sel=self.rules.selection()
-        if sel:
+        if not sel:
+            self.footer.configure(text="请先选中一项订阅，再点击「检查所选」。")
+            return
+        rule_id=int(sel[0])
+        if rule_id not in self.manual:
+            self.manual[rule_id]=None
             with self.db:
-                self.db.execute("UPDATE rules SET due=0 WHERE id=?",sel)
-                self.db.execute("UPDATE scans SET due=0 WHERE rule=?",sel)
-            self.refresh()
+                self.db.execute("UPDATE rules SET due=0 WHERE id=?",(rule_id,))
+                self.db.execute("UPDATE scans SET due=0 WHERE rule=?",(rule_id,))
+        self.poll()
+
+    def show_manual_queue(self,now):
+        for rule_id in self.manual:
+            if self.active==rule_id or not self.rules.exists(str(rule_id)):
+                continue
+            row=self.db.execute("""SELECT s.due,s.note FROM rules r LEFT JOIN sites s ON s.site=r.site
+                                   WHERE r.id=?""",(rule_id,)).fetchone()
+            if row is None:
+                continue
+            remaining=(row["due"] or 0)-now
+            if remaining>0:
+                reason=row["note"] or "同站请求间隔"
+                status=f"已排队 · {reason} · {remaining} 秒后可检查"
+            else:
+                status="已排队 · 等待当前检查结束"
+            self.rules.set(str(rule_id),"检查状态",status)
 
     def remove(self):
         sel=self.rules.selection()
         if sel and messagebox.askyesno("移除订阅","移除选中的订阅？已收到的更新记录会保留。",parent=self.root):
             with self.db:
                 self.db.execute("DELETE FROM rules WHERE id=?",sel)
+            self.manual.pop(int(sel[0]),None)
             self.refresh()
 
     def open_selected(self):
@@ -360,6 +383,7 @@ class Desktop:
 
     def poll(self):
         now=int(time.time())
+        self.show_manual_queue(now)
         interval=int(setting(self.db,"interval","15"))*60
         if self.active is not None:
             try:
@@ -369,10 +393,13 @@ class Desktop:
             r=self.db.execute("SELECT * FROM rules WHERE id=?",(self.active,)).fetchone()
             self.active=None
             if self.discard_active:
+                if r:
+                    self.manual.pop(r["id"],None)
                 r=None
                 self.discard_active=False
             if r:
                 if error:
+                    self.manual.pop(r["id"],None)
                     delay=min(86400,max(900,interval)*2**min(6,r["failures"]))
                     note=display_error(error)
                     with self.db:
@@ -385,16 +412,24 @@ class Desktop:
                     try:
                         accept(self.db,r,self.scan,items,now,interval)
                     except ValueError as problem:
+                        self.manual.pop(r["id"],None)
                         with self.db:
                             self.db.execute("UPDATE rules SET due=?,status=? WHERE id=?",(now+interval,str(problem),r["id"]))
+                    due=self.db.execute("SELECT due FROM rules WHERE id=?",(r["id"],)).fetchone()
+                    if due[0]>now:
+                        self.manual.pop(r["id"],None)
             self.refresh()
         pending=self.db.execute("SELECT site,title FROM history WHERE pending=1 ORDER BY found DESC,rowid DESC").fetchall()
         if pending:
             self.popup(f"发现 {len(pending)} 件新作品",f'{pending[0]["site"]}  ·  {pending[0]["title"]}')
             with self.db:
                 self.db.execute("UPDATE history SET pending=0 WHERE pending=1")
-        r=self.db.execute("""SELECT r.* FROM rules r LEFT JOIN sites s ON s.site=r.site
-            WHERE r.due<=? AND COALESCE(s.due,0)<=? ORDER BY r.due,r.id LIMIT 1""",(now,now)).fetchone()
+        eligible={row["id"]:row for row in self.db.execute("""SELECT r.* FROM rules r
+            LEFT JOIN sites s ON s.site=r.site WHERE r.due<=? AND COALESCE(s.due,0)<=?
+            ORDER BY r.due,r.id""",(now,now))}
+        r=next((eligible[i] for i in self.manual if i in eligible),None)
+        if r is None:
+            r=next(iter(eligible.values()),None)
         if r:
             self.active=r["id"]
             with self.db:
@@ -415,6 +450,7 @@ class Desktop:
                     self.results.put((None,error))
             threading.Thread(target=work,daemon=True).start()
             self.refresh()
+        self.show_manual_queue(now)
 
 
 def main():

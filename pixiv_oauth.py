@@ -104,7 +104,7 @@ def app_page(kind, query, stream, cursor, proxy, uid):
     else:
         args = ["search", "--search-by", "tag-exact", "--sort", "date_desc", "--type",
                 "novel" if novels else "artwork", *args]
-        if rating:
+        if rating and not novels:
             args.extend(["--rating", "r18g" if rating == 2 else "r18"])
         args.extend(["--", query])
     data = run(args, proxy)
