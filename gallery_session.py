@@ -15,8 +15,9 @@ from bs4 import BeautifulSoup
 import requests
 
 from accounts import protect, reveal
+from sources import GALLERY_PROFILE_PREFIX
 
-PREFIX = "artwatch-profile:"
+PREFIX = GALLERY_PROFILE_PREFIX
 BROWSERS = {"msedge.exe", "chrome.exe", "brave.exe", "vivaldi.exe"}
 CHECK = {"E-Hentai":"https://e-hentai.org/home.php", "ExHentai":"https://exhentai.org/"}
 LOCK = threading.Lock()

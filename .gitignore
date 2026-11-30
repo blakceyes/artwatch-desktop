@@ -4,4 +4,7 @@ build/
 dist/
 *.spec
 *.sqlite*
+.gradle/
+.kotlin/
+local.properties
 

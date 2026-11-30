@@ -1,0 +1,189 @@
+package com.artwatch.android
+
+import android.annotation.SuppressLint
+import android.net.Uri
+import android.os.Bundle
+import android.util.Base64
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.security.MessageDigest
+import java.security.SecureRandom
+
+class LoginActivity : ComponentActivity() {
+    private lateinit var web: WebView
+    private lateinit var status: TextView
+    private lateinit var verify: Button
+    private lateinit var mode: String
+    private var verifier = ""
+    private var verifying = false
+    private val cookies get() = CookieManager.getInstance()
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        mode = intent.getStringExtra("mode").orEmpty()
+        if (mode !in setOf(WatchRuntime.PIXIV, WatchRuntime.OAUTH, WatchRuntime.PUBLIC) ||
+            mode == WatchRuntime.OAUTH && !WatchRuntime.oauthConfigured) {
+            finish()
+            return
+        }
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            ViewCompat.setOnApplyWindowInsetsListener(this) { view, insets ->
+                val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                insets
+            }
+        }
+        status = TextView(this).apply {
+            text = if (mode == WatchRuntime.OAUTH) "完成 Pixiv 登录后会自动返回" else "请在站点登录，完成后点验证"
+            setPadding(24, 12, 24, 12)
+        }
+        layout.addView(status)
+        val controls = LinearLayout(this)
+        val back = Button(this).apply { text = "返回"; setOnClickListener { finish() } }
+        controls.addView(back)
+        verify = Button(this).apply { text = "验证并保存"; setOnClickListener { verifyWebsite() } }
+        if (mode != WatchRuntime.OAUTH) controls.addView(verify)
+        if (mode == WatchRuntime.PUBLIC) {
+            val restricted = Button(this).apply { text = "打开里站"; setOnClickListener { openRestricted() } }
+            controls.addView(restricted)
+        }
+        layout.addView(controls)
+        web = WebView(this).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    val uri = request.url
+                    if (!request.isForMainFrame) return uri.scheme != "https"
+                    if (mode == WatchRuntime.OAUTH && uri.scheme == "pixiv" &&
+                        uri.host == "account" && uri.path == "/login") {
+                        val current = view.url?.let(Uri::parse)
+                        val code = uri.getQueryParameter("code")
+                        if (current?.scheme == "https" && current.host in pixivHosts && !code.isNullOrBlank() &&
+                            uri.port == -1 && uri.userInfo == null && verifier.isNotBlank()) {
+                            validate(WatchRuntime.OAUTH) { WatchRuntime.exchange(this@LoginActivity, code, verifier); "" }
+                        }
+                        return true
+                    }
+                    return !allowed(uri)
+                }
+            }
+        }
+        layout.addView(web, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        setContentView(layout)
+        cookies.setAcceptCookie(true)
+        web.loadUrl(when (mode) {
+            WatchRuntime.PIXIV -> "https://accounts.pixiv.net/login?return_to=https%3A%2F%2Fwww.pixiv.net%2F"
+            WatchRuntime.OAUTH -> oauthUrl()
+            else -> "$PUBLIC/home.php"
+        })
+    }
+
+    private fun allowed(uri: Uri): Boolean = uri.scheme == "https" &&
+        (uri.port == -1 || uri.port == 443) && uri.userInfo == null &&
+        uri.host in (if (mode == WatchRuntime.PUBLIC) galleryHosts else pixivHosts)
+
+    private fun oauthUrl(): String {
+        val random = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        verifier = Base64.encodeToString(random, b64Flags)
+        val hash = MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII))
+        val challenge = Base64.encodeToString(hash, b64Flags)
+        return Uri.parse("https://app-api.pixiv.net/web/v1/login").buildUpon()
+            .appendQueryParameter("code_challenge", challenge)
+            .appendQueryParameter("code_challenge_method", "S256")
+            .appendQueryParameter("client", "pixiv-android").build().toString()
+    }
+
+    private fun openRestricted() {
+        val header = cookies.getCookie(PUBLIC).orEmpty()
+        val fields = header.split(';').map(String::trim).associate { it.substringBefore('=') to it.substringAfter('=', "") }
+        val pair = listOf("ipb_member_id", "ipb_pass_hash").map { name -> name to fields[name].orEmpty() }
+        if (pair.any { (_, value) -> value.isBlank() }) {
+            status.setText(R.string.gallery_login_needed)
+            return
+        }
+        val old = cookies.getCookie(RESTRICTED).orEmpty()
+        if (pair.any { (name, value) -> old.split(';').none { it.trim() == "$name=$value" } }) {
+            cookies.setCookie(RESTRICTED, "igneous=; Max-Age=0; Path=/; Secure")
+        }
+        val (member, hash) = pair
+        cookies.setCookie(RESTRICTED, "${member.first}=${member.second}; Path=/; Secure; HttpOnly") {
+            cookies.setCookie(RESTRICTED, "${hash.first}=${hash.second}; Path=/; Secure; HttpOnly") {
+                if (!isFinishing && !isDestroyed) web.loadUrl("$RESTRICTED/")
+            }
+        }
+    }
+
+    private fun verifyWebsite() {
+        cookies.flush()
+        if (mode == WatchRuntime.PIXIV) {
+            val header = cookies.getCookie("https://www.pixiv.net/").orEmpty()
+            validate(mode) { WatchRuntime.saveWebPixiv(this, header); "" }
+        } else {
+            val public = cookies.getCookie(PUBLIC).orEmpty()
+            val restricted = cookies.getCookie(RESTRICTED).orEmpty()
+            validate(mode) { WatchRuntime.saveGallery(this, public, restricted, true) }
+        }
+    }
+
+    private fun validate(site: String, check: () -> String) {
+        if (verifying) return
+        verifying = true
+        verify.isEnabled = false
+        status.text = "正在验证后台访问…"
+        lifecycleScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { check() }
+                WatchJobs.run(applicationContext)
+                if (site != WatchRuntime.PUBLIC || result == "已验证") {
+                    setResult(RESULT_OK)
+                    finish()
+                } else {
+                    setResult(RESULT_OK)
+                    status.text = getString(R.string.gallery_login_result, result)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                status.text = watchError(error)
+            } finally {
+                verifying = false
+                verify.isEnabled = true
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        if (::web.isInitialized) {
+            (web.parent as? ViewGroup)?.removeView(web)
+            web.destroy()
+        }
+        super.onDestroy()
+    }
+
+    private companion object {
+        const val PUBLIC = "https://e-hentai.org"
+        const val RESTRICTED = "https://exhentai.org"
+        const val b64Flags = Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP
+        val pixivHosts = setOf("www.pixiv.net", "accounts.pixiv.net", "app-api.pixiv.net")
+        val galleryHosts = setOf("e-hentai.org", "forums.e-hentai.org", "exhentai.org")
+    }
+}

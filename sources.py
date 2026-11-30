@@ -7,8 +7,10 @@ from dataclasses import dataclass
 from urllib.parse import parse_qs, quote, urlsplit
 
 import requests
-import gallery_session
 from bs4 import BeautifulSoup
+
+
+GALLERY_PROFILE_PREFIX = "artwatch-profile:"
 
 
 class SitePause(Exception):
@@ -131,7 +133,8 @@ def detail_request(site, work, url, proxy, cookie):
     base={"E-Hentai":"https://e-hentai.org", "ExHentai":"https://exhentai.org"}[site]
     if not re.fullmatch(re.escape(base)+r"/g/"+re.escape(work)+r"/[0-9a-fA-F]+/?",url):
         raise ValueError("画廊地址无效")
-    if cookie.startswith(gallery_session.PREFIX):
+    if cookie.startswith(GALLERY_PROFILE_PREFIX):
+        import gallery_session
         response=gallery_session.read_page(cookie,site,url,proxy)
     else:
         response=requests.get(url,**opts)
@@ -165,6 +168,20 @@ def required_rating(query):
     return None
 
 
+def suggest(site, word, proxy=""):
+    opts = {"timeout": (4, 6), "proxies": {"https": proxy} if proxy else None}
+    if site == "Pixiv":
+        response = requests.get("https://www.pixiv.net/rpc/cps.php", params={"keyword": word, "lang": "zh"},
+                                headers={"Referer": "https://www.pixiv.net/"}, **opts)
+        response.raise_for_status()
+        return [row["tag_name"] for row in response.json()["candidates"]][:10]
+    response = requests.post("https://api.e-hentai.org/api.php", json={"method":"tagsuggest","text":word},
+                             headers={"Referer":"https://e-hentai.org/"}, **opts)
+    response.raise_for_status()
+    tags = response.json()["tags"]
+    return [f'{row["ns"]}:{row["tn"]}' for row in tags.values()][:10] if tags else []
+
+
 def fetch(site, kind, query, proxy, stream, cursor, cookie):
     params = {}
     rating = None
@@ -190,7 +207,8 @@ def fetch(site, kind, query, proxy, stream, cursor, cookie):
     headers = {"Referer": base + "/", "User-Agent": "ArtWatch/0.2 (personal update notifier)"}
     if cookie:
         headers["Cookie"] = cookie
-    if site!="Pixiv" and cookie.startswith(gallery_session.PREFIX):
+    if site!="Pixiv" and cookie.startswith(GALLERY_PROFILE_PREFIX):
+        import gallery_session
         response=gallery_session.read_page(cookie,site,url,proxy,params)
     else:
         response = requests.get(url, params=params, headers=headers, allow_redirects=False,

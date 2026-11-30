@@ -7,19 +7,7 @@ from tkinter.font import Font
 
 import requests
 
-
-def suggest(site, word, proxy):
-    opts = {"timeout": (4, 6), "proxies": {"https": proxy} if proxy else None}
-    if site == "Pixiv":
-        response = requests.get("https://www.pixiv.net/rpc/cps.php", params={"keyword": word, "lang": "zh"},
-                                headers={"Referer": "https://www.pixiv.net/"}, **opts)
-        response.raise_for_status()
-        return [row["tag_name"] for row in response.json()["candidates"]][:10]
-    response = requests.post("https://api.e-hentai.org/api.php", json={"method":"tagsuggest","text":word},
-                             headers={"Referer":"https://e-hentai.org/"}, **opts)
-    response.raise_for_status()
-    tags = response.json()["tags"]
-    return [f'{row["ns"]}:{row["tn"]}' for row in tags.values()][:10] if tags else []
+from sources import suggest
 
 
 class TagEditor(ttk.Frame):

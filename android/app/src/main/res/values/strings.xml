@@ -1,0 +1,4 @@
+<resources>
+    <string name="gallery_login_needed">请先登录 E-Hentai</string>
+    <string name="gallery_login_result">表站已保存 · 里站 %1$s</string>
+</resources>

@@ -40,3 +40,26 @@ python -m pip install pyinstaller
 
 生成的可执行文件位于 dist 目录。
 
+## 安卓版
+
+安卓试用版用系统通知提醒新作品，支持公开订阅、登录后检查、暂停、手动检查和历史详情。首次检查只记录已有作品。后台通过 WorkManager 检查，间隔可设为 15–1440 分钟，系统休眠时可能延后。Windows 和安卓各自保存订阅、历史和登录状态。
+
+安卓 7.0（API 24）及以上可用，调试包包含 ARM64 和 x86-64。构建需要 JDK 17、Android SDK Platform 35 和 Python 3.13。在仓库根目录运行：
+
+```powershell
+Set-Location android
+.\gradlew.bat :app:assembleDebug
+```
+
+APK 生成于 `android/app/build/outputs/apk/debug/app-debug.apk`，可以通过 USB 安装到测试设备：
+
+```powershell
+adb install -r .\app\build\outputs\apk\debug\app-debug.apk
+```
+
+「设置 → 登录 Pixiv」在应用内打开 Pixiv 登录页。验证成功后，后台使用保存的会话查询。构建时提供有权使用且与该 Pixiv 移动授权流程兼容的 `PIXIV_CLIENT_ID`、`PIXIV_CLIENT_SECRET` 环境变量，设置页会同时显示 PKCE 应用授权入口。构建配置会打入 APK，请仅提供可用于公开客户端的配置。
+
+画廊登录后点「验证并保存」。如果表站通过而里站未确认，可点「打开里站」，确认页面可以访问后再次验证。两站分别检查，账号的站点访问权限和后台 HTTP 请求的实际结果决定可读范围。
+
+登录流程参考了 [PixEz](https://github.com/Notsfsssf/pixez-flutter) 的 Pixiv PKCE 授权与 [EhViewer](https://github.com/EhViewer-NekoInverter/EhViewer) 的画廊 WebView 登录。
+

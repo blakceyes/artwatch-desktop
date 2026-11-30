@@ -1,0 +1,64 @@
+plugins {
+    id 'com.android.application' version '8.7.3'
+    id 'org.jetbrains.kotlin.android' version '2.0.21'
+    id 'org.jetbrains.kotlin.plugin.compose' version '2.0.21'
+    id 'com.chaquo.python' version '17.0.0'
+}
+
+android {
+    namespace 'com.artwatch.android'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.artwatch.android'
+        minSdk 24
+        targetSdk 35
+        versionCode 1
+        versionName '0.1.0'
+        ndk { abiFilters 'arm64-v8a', 'x86_64' }
+    }
+
+    buildFeatures {
+        compose true
+        buildConfig true
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+
+    ['PIXIV_CLIENT_ID', 'PIXIV_CLIENT_SECRET'].each { key ->
+        def value = providers.environmentVariable(key).orElse('').get()
+        defaultConfig.buildConfigField('String', key, groovy.json.JsonOutput.toJson(value))
+    }
+}
+
+def stagePython = tasks.register('stageSharedPython', Sync) {
+    from(rootProject.projectDir.parentFile) { include 'store.py', 'sources.py' }
+    into layout.buildDirectory.dir('shared-python')
+}
+
+chaquopy {
+    defaultConfig {
+        version = '3.13'
+        pip {
+            install 'requests==2.32.5'
+            install 'beautifulsoup4==4.13.4'
+        }
+    }
+    sourceSets { main { srcDir(layout.buildDirectory.dir('shared-python').get().asFile) } }
+}
+
+tasks.matching { it.name.startsWith('merge') && it.name.endsWith('PythonSources') }.configureEach {
+    dependsOn(stagePython)
+}
+
+dependencies {
+    implementation platform('androidx.compose:compose-bom:2024.12.01')
+    implementation 'androidx.compose.material3:material3'
+    implementation 'androidx.activity:activity-compose:1.10.1'
+    implementation 'androidx.core:core-ktx:1.15.0'
+    implementation 'androidx.work:work-runtime-ktx:2.10.1'
+}
