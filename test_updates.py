@@ -10,6 +10,48 @@ from store import accept, connect, next_scan
 
 
 class UpdateFlow(unittest.TestCase):
+    def test_auto_round_and_saved_interval_in_settings(self):
+        from tkinter import ttk
+        from store import schedule_round, setting
+        db=connect(":memory:")
+        root=tk.Tk()
+        self.addCleanup(db.close)
+        self.addCleanup(root.destroy)
+        db.executemany("INSERT INTO rules(site,kind,query) VALUES('Pixiv','标签组合',?)",[("A",),("B",)])
+        ui=Desktop(root,db)
+        self.assertEqual(schedule_round(db,1000,900,{},False),(0,4))
+        for i,(rule_id, stream) in enumerate(db.execute("SELECT rule,stream FROM auto_work ORDER BY rule,stream").fetchall()):
+            r=db.execute("SELECT * FROM rules WHERE id=?",(rule_id,)).fetchone()
+            scan=next_scan(db,r,stream=stream)
+            accept(db,r,scan,Page([]),1000+i*30,900)
+            state=schedule_round(db,1000+i*30,900,{},False)
+            self.assertEqual(state[1],3-i)
+        self.assertEqual(state,(1990,0))
+        self.assertEqual(schedule_round(db,1989,900,{},False),(1990,0))
+
+        ui.settings()
+        def widgets(parent):
+            for child in parent.winfo_children():
+                yield child
+                yield from widgets(child)
+        window=next(w for w in root.winfo_children() if isinstance(w,tk.Toplevel))
+        entry=next(w for w in widgets(window) if isinstance(w,ttk.Entry))
+        save=next(w for w in widgets(window) if isinstance(w,ttk.Button) and w.cget('text')=='保存')
+        self.assertEqual(entry.get(),'15')
+        with patch('app.messagebox.showinfo') as notice, patch('app.time.time',return_value=1990):
+            for bad in ('0','-1','4','','5.1','1441','²'):
+                entry.delete(0,'end')
+                entry.insert(0,bad)
+                save.invoke()
+                self.assertEqual(setting(db,'interval','15'),'15')
+            self.assertEqual(notice.call_count,7)
+            entry.delete(0,'end')
+            entry.insert(0,'5')
+            save.invoke()
+        self.assertEqual(setting(db,'interval','15'),'5')
+        self.assertEqual(schedule_round(db,2289,300,{},False),(2290,0))
+        self.assertEqual(schedule_round(db,2290,300,{},False),(0,4))
+
     def test_paused_rule_skips_manual_and_auto_checks(self):
         db=connect(":memory:")
         root=tk.Tk()

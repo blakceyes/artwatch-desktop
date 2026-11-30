@@ -1,6 +1,5 @@
 import sqlite3
 import json
-from datetime import datetime
 from sources import required_rating
 
 
@@ -22,6 +21,8 @@ def connect(path):
             pending INTEGER DEFAULT 1, PRIMARY KEY(site,work));
         CREATE TABLE IF NOT EXISTS sites(site TEXT PRIMARY KEY, due INTEGER, note TEXT);
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS auto_work(rule INTEGER REFERENCES rules(id) ON DELETE CASCADE,
+            stream TEXT, PRIMARY KEY(rule,stream));
         CREATE TABLE IF NOT EXISTS scans(
             rule INTEGER REFERENCES rules(id) ON DELETE CASCADE, stream TEXT, due INTEGER DEFAULT 0,
             anchor TEXT, head TEXT DEFAULT '[]', cursor TEXT DEFAULT '', warning TEXT DEFAULT '',
@@ -64,6 +65,35 @@ def next_scan(db, rule, app_api=False, stream=None):
     return db.execute("SELECT * FROM scans WHERE rule=? ORDER BY due,stream LIMIT 1",(rule["id"],)).fetchone()
 
 
+def schedule_round(db, now, interval, manual, token_active):
+    """Persist the round roster and one clock shared by all subscriptions."""
+    deadline = int(setting(db,"auto_next","-1"))
+    running = deadline == 0
+    with db:
+        if deadline < 0:
+            last = db.execute("SELECT MAX(last_ok) FROM rules WHERE paused=0").fetchone()[0]
+            deadline = last + interval if last else now
+        new_round = not running and now >= deadline
+        candidates = db.execute("""SELECT * FROM rules WHERE paused=0 AND
+            NOT EXISTS(SELECT 1 FROM auto_work WHERE rule=rules.id) AND
+            NOT EXISTS(SELECT 1 FROM sites WHERE site=rules.site AND note<>'' AND due>?) AND
+            (due=0 OR (? AND (failures=0 OR due<=?))) ORDER BY id""", (now,new_round,now)).fetchall()
+        for rule in candidates:
+            if rule["id"] in manual:
+                continue
+            streams=scan_streams(rule,rule["site"]=="Pixiv" and token_active)
+            db.executemany("INSERT OR IGNORE INTO auto_work VALUES(?,?)",[(rule["id"],s) for s in streams])
+            db.execute("UPDATE rules SET due=? WHERE id=? AND due=0",(now,rule["id"]))
+        pending=db.execute("SELECT COUNT(*) FROM auto_work").fetchone()[0]
+        if pending:
+            deadline=0
+        elif running or new_round:
+            deadline=now+interval
+        if str(deadline)!=setting(db,"auto_next",""):
+            db.execute("INSERT OR REPLACE INTO settings VALUES('auto_next',?)",(str(deadline),))
+    return deadline,pending
+
+
 def accept(db, rule, scan, page, now, interval, *, manual=False):
     items = page.items
     keys = [item[0] for item in items]
@@ -103,10 +133,11 @@ def accept(db, rule, scan, page, now, interval, *, manual=False):
         batches = scan["batch_count"] + 1
         deferred = more and not manual and batches >= AUTO_BATCH_LIMIT
         due = now if more and not deferred else now + interval
+        if not manual and due>now:
+            db.execute("DELETE FROM auto_work WHERE rule=? AND stream=?",(rule["id"],scan["stream"]))
         label = {"novels":"小说", "artworks":"插画漫画", "manga":"漫画"}.get(scan["stream"],"作品")
         if deferred:
-            resume = datetime.fromtimestamp(due).strftime("%H:%M")
-            warning = f"{label}补查进度已保存 · {resume} 继续"
+            warning = f"{label}补查进度已保存 · 下轮继续"
         db.execute("""UPDATE scans SET anchor=?,head=?,cursor=?,due=?,warning=?,batch_count=?,anchor_time=?,head_time=? WHERE rule=? AND stream=?""",
                    (json.dumps(anchor) if more else head,head,page.cursor if more else "",due,warning,
                     batches if more and not deferred else 0,cutoff if more else head_time,head_time,rule["id"],scan["stream"]))

@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 import requests
 
 from sources import SitePause, fetch
-from store import accept, connect, next_scan, scan_streams, setting
+from store import accept, connect, next_scan, scan_streams, schedule_round, setting
 from accounts import FIELDS, cookie_header, protect, reveal
 from web_login import LOGIN, sign_in
 import pixiv_oauth
@@ -48,6 +48,7 @@ class Desktop:
         self.root, self.db = root, db
         self.results = queue.Queue()
         self.manual = {}
+        self.schedule_state = None
         self.active = None
         self.discard_active = False
         self.scan = None
@@ -90,7 +91,8 @@ class Desktop:
         self.footer = ttk.Label(outer)
         self.footer.pack(anchor="w",pady=(10,0))
         self.refresh()
-        root.after(250,self.tick)
+        self.timer=root.after(250,self.tick)
+        root.bind("<Destroy>",lambda event: root.after_cancel(self.timer) if event.widget is root else None,add="+")
 
     def table(self, parent, columns, widths):
         frame = ttk.Frame(parent)
@@ -114,7 +116,7 @@ class Desktop:
             if r["hold"] and r["hold"]>now and r["note"]:
                 state=f'{r["note"]} · {stamp(r["hold"])} 再试'
             if self.active==r["id"]:
-                state="正在检查…"
+                state="正在检查…" if r["id"] in self.manual else "本轮自动检查中…"
             if r["paused"]:
                 state="已暂停"
             self.rules.insert("", "end",iid=str(r["id"]),values=(r["site"],r["kind"],r["query"],stamp(r["last_ok"]),state))
@@ -126,9 +128,17 @@ class Desktop:
             self.hist.insert("","end",iid=str(r["rowid"]),values=(stamp(r["found"]),r["site"],r["title"]))
         if selected_history and self.hist.exists(selected_history[0]):
             self.hist.selection_set(selected_history[0])
-        count=len(self.rules.get_children())
+        self.update_schedule_footer()
+
+    def update_schedule_footer(self):
         interval=setting(self.db,"interval","15")
-        self.footer.configure(text=f"{count} 项订阅   ·   每 {interval} 分钟检查   ·   最小化后继续运行，关闭窗口即退出")
+        deadline,pending=self.schedule_state or (0,0)
+        text="正在读取计划"
+        if pending:
+            text=f"本轮自动检查中 · 剩余 {pending} 项分类"
+        elif deadline:
+            text=f"下轮自动检查 {datetime.fromtimestamp(deadline):%H:%M:%S}"
+        self.footer.configure(text=f"{text}   ·   每轮结束后等待 {interval} 分钟   ·   最小化后继续运行")
 
     def dialog(self,title):
         win=tk.Toplevel(self.root)
@@ -208,7 +218,7 @@ class Desktop:
         win,p=self.dialog("检查设置")
         interval=tk.StringVar(value=setting(self.db,"interval","15"))
         proxy=tk.StringVar(value=setting(self.db,"proxy",""))
-        for label,var in [("每项订阅的检查间隔（分钟，5–1440）",interval),("HTTP 代理地址（留空使用系统网络）",proxy)]:
+        for label,var in [("自动检查轮次间隔（分钟，5–1440）",interval),("HTTP 代理地址（留空使用系统网络）",proxy)]:
             ttk.Label(p,text=label).pack(anchor="w")
             ttk.Entry(p,width=46,textvariable=var).pack(fill="x",pady=(4,12))
         entries={}
@@ -243,8 +253,10 @@ class Desktop:
         ttk.Button(p,text="手动输入 Cookie…",command=toggle_manual).pack(anchor="w",pady=6)
         def save():
             address=proxy.get().strip()
-            if not interval.get().isdigit() or not 5<=int(interval.get())<=1440:
+            minutes=interval.get().strip()
+            if not re.fullmatch(r"[0-9]{1,4}",minutes) or not 5<=int(minutes)<=1440:
                 return messagebox.showinfo("检查间隔","请输入 5 至 1440 之间的整数。",parent=win)
+            minutes=int(minutes)
             if address and (urlsplit(address).scheme not in ("http","https") or not urlsplit(address).hostname):
                 return messagebox.showinfo("代理地址","请输入包含 http:// 或 https:// 的地址。",parent=win)
             try:
@@ -257,10 +269,11 @@ class Desktop:
                         changes[site]=protect(cookie_header(site,value))
             except (ValueError, TypeError) as error:
                 return messagebox.showinfo("登录信息",str(error),parent=win)
+            previous_interval=setting(self.db,"interval","15")
             with self.db:
-                self.db.executemany("INSERT OR REPLACE INTO settings VALUES(?,?)",[("interval",interval.get()),("proxy",address)])
-                self.db.execute("UPDATE scans SET due=MIN(due,?) WHERE cursor=''",(int(time.time())+int(interval.get())*60,))
-                self.db.execute("UPDATE rules SET due=MIN(due,?) WHERE failures=0",(int(time.time())+int(interval.get())*60,))
+                self.db.executemany("INSERT OR REPLACE INTO settings VALUES(?,?)",[("interval",str(minutes)),("proxy",address)])
+                if int(previous_interval)!=minutes and int(setting(self.db,"auto_next","0"))>0:
+                    self.db.execute("UPDATE settings SET value=? WHERE key='auto_next'",(str(int(time.time())+minutes*60),))
                 for site,value in changes.items():
                     if site=="Pixiv" and setting(self.db,pixiv_oauth.SESSION_KEY,""):
                         self.db.execute("DELETE FROM settings WHERE key=?",(pixiv_oauth.SESSION_KEY,))
@@ -279,6 +292,7 @@ class Desktop:
             messagebox.showerror("打开官网","Windows 无法打开登录页，请检查 HTTPS 的默认浏览器设置。",parent=parent)
 
     def reset_pixiv_scans(self):
+        self.db.execute("DELETE FROM auto_work WHERE rule IN (SELECT id FROM rules WHERE site='Pixiv')")
         for row in self.db.execute("SELECT id FROM rules WHERE site='Pixiv'"):
             self.manual.pop(row["id"],None)
         self.db.execute("DELETE FROM scans WHERE rule IN (SELECT id FROM rules WHERE site='Pixiv')")
@@ -346,6 +360,7 @@ class Desktop:
             return
         rule_id=int(sel[0])
         with self.db:
+            self.db.execute("DELETE FROM auto_work WHERE rule=?",(rule_id,))
             self.db.execute("""UPDATE rules SET paused=1-paused,
                 due=CASE WHEN paused=1 THEN 0 ELSE due END WHERE id=?""",(rule_id,))
         self.manual.pop(rule_id,None)
@@ -369,6 +384,7 @@ class Desktop:
             streams=list(scan_streams(rule,app_api))
             self.manual[rule_id]=ManualCheck(streams,started=self.active==rule_id)
             with self.db:
+                self.db.execute("DELETE FROM auto_work WHERE rule=?",(rule_id,))
                 self.db.execute("UPDATE rules SET due=0 WHERE id=?",(rule_id,))
         self.poll()
 
@@ -437,7 +453,7 @@ class Desktop:
         try:
             self.poll()
         finally:
-            self.root.after(800,self.tick)
+            self.timer=self.root.after(800,self.tick)
 
     def poll(self):
         now=int(time.time())
@@ -461,7 +477,9 @@ class Desktop:
                     delay=min(86400,max(900,interval)*2**min(6,r["failures"]))
                     note=display_error(error)
                     with self.db:
+                        self.db.execute("DELETE FROM auto_work WHERE rule=?",(r["id"],))
                         if isinstance(error,SitePause):
+                            self.db.execute("DELETE FROM auto_work WHERE rule IN (SELECT id FROM rules WHERE site=?)",(r["site"],))
                             delay=max(delay,error.seconds,3600)
                             self.db.execute("INSERT OR REPLACE INTO sites VALUES(?,?,?)",(r["site"],now+delay,note))
                         self.db.execute("UPDATE rules SET status=?,due=?,failures=failures+1 WHERE id=?",
@@ -491,6 +509,7 @@ class Desktop:
                     except ValueError as problem:
                         self.manual.pop(r["id"],None)
                         with self.db:
+                            self.db.execute("DELETE FROM auto_work WHERE rule=?",(r["id"],))
                             self.db.execute("UPDATE rules SET due=?,status=? WHERE id=?",(now+interval,str(problem),r["id"]))
             self.refresh()
         pending=self.db.execute("SELECT site,title FROM history WHERE pending=1 ORDER BY found DESC,rowid DESC").fetchall()
@@ -498,9 +517,14 @@ class Desktop:
             self.popup(f"发现 {len(pending)} 件新作品",f'{pending[0]["site"]}  ·  {pending[0]["title"]}')
             with self.db:
                 self.db.execute("UPDATE history SET pending=0 WHERE pending=1")
-        eligible={row["id"]:row for row in self.db.execute("""SELECT r.* FROM rules r
-            LEFT JOIN sites s ON s.site=r.site WHERE r.paused=0 AND r.due<=? AND COALESCE(s.due,0)<=?
-            ORDER BY r.due,r.id""",(now,now))}
+        state=schedule_round(self.db,now,interval,self.manual,bool(setting(self.db,pixiv_oauth.SESSION_KEY,"")))
+        if state!=self.schedule_state:
+            self.schedule_state=state
+            self.update_schedule_footer()
+        available=self.db.execute("""SELECT r.*, EXISTS(SELECT 1 FROM auto_work WHERE rule=r.id) AS queued
+            FROM rules r LEFT JOIN sites s ON s.site=r.site WHERE r.paused=0 AND COALESCE(s.due,0)<=?
+            ORDER BY r.due,r.id""",(now,))
+        eligible={row["id"]:row for row in available if row["queued"] or row["id"] in self.manual}
         r=next((eligible[i] for i in self.manual if i in eligible),None)
         if r is None:
             r=next(iter(eligible.values()),None)
@@ -513,7 +537,9 @@ class Desktop:
             check=self.manual.get(r["id"])
             if check:
                 check.started=True
-            self.scan=next_scan(self.db,r,app_api=bool(token),stream=check.streams[0] if check else None)
+            stream=check.streams[0] if check else self.db.execute(
+                "SELECT stream FROM auto_work WHERE rule=? ORDER BY stream LIMIT 1",(r["id"],)).fetchone()[0]
+            self.scan=next_scan(self.db,r,app_api=bool(token),stream=stream)
             scan=self.scan
             account=setting(self.db,"account:"+r["site"],"")
             def work():
