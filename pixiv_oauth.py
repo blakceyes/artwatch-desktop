@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from requests.utils import get_environ_proxies, select_proxy
 
-from sources import Page, SitePause, required_rating
+from sources import Page, SitePause, required_rating, work_details
 
 
 SESSION_KEY = "oauth:Pixiv"
@@ -116,12 +116,14 @@ def app_page(kind, query, stream, cursor, proxy, uid):
     data = run(args, proxy)
     items = []
     published = {}
+    details = {}
     for row in data["records"]:
         if rating and str(row.get("x_restrict")) != str(rating):
             continue
         ident = str(int(row["id"]))
         prefix = "novel/show.php?id=" if novels else "artworks/"
         key = ("n:" if novels else "") + ident
+        details[key]=work_details(row)
         items.append((key, row.get("title") or "#" + ident, "https://www.pixiv.net/" + prefix + ident))
         if row.get("published_at"):
             try:
@@ -137,4 +139,4 @@ def app_page(kind, query, stream, cursor, proxy, uid):
         if next_page <= number:
             raise ValueError("Pixiv 返回了重复的分页位置")
         following = f"{size}/{next_page}"
-    return Page(items, following, published=published)
+    return Page(items, following, published=published,details=details)

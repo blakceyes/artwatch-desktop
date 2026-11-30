@@ -30,6 +30,8 @@ def connect(path):
     """)
     columns = {row['name'] for row in db.execute('PRAGMA table_info(scans)')}
     with db:
+        if 'detail' not in {row['name'] for row in db.execute('PRAGMA table_info(history)')}:
+            db.execute('ALTER TABLE history ADD COLUMN detail TEXT')
         if 'paused' not in {row['name'] for row in db.execute('PRAGMA table_info(rules)')}:
             db.execute('ALTER TABLE rules ADD COLUMN paused INTEGER NOT NULL DEFAULT 0')
         if 'batch_count' not in columns:
@@ -130,6 +132,9 @@ def accept(db, rule, scan, page, now, interval, *, manual=False):
                     continue
                 count += db.execute("INSERT OR IGNORE INTO history(site,work,title,url,found) VALUES(?,?,?,?,?)",
                                     (rule["site"],work,title,url,now)).rowcount
+            if page.details and work in page.details:
+                db.execute("UPDATE history SET detail=? WHERE site=? AND work=? AND detail IS NULL",
+                           (json.dumps(page.details[work],ensure_ascii=False),rule["site"],work))
         batches = scan["batch_count"] + 1
         deferred = more and not manual and batches >= AUTO_BATCH_LIMIT
         due = now if more and not deferred else now + interval

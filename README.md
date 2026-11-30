@@ -16,6 +16,8 @@ E-Hentai 与 ExHentai 继续使用各自的网页登录设置。
 
 ## 分发 Windows 版
 
+「更新记录」显示作品作者和页数。选中一行，可查看并复制全部标签。旧记录和列表缺少的字段会在选中时补取并保存在本机。画廊作者取自 artist 标签，小说页数取自作品详情。
+
 完整解压 ArtWatch-Windows-x64.zip 后打开 ArtWatch.exe，保留同目录的 tools 文件夹。压缩包包含 Pixiv 登录组件及其 MIT 许可证。
 
 ## 从源码运行

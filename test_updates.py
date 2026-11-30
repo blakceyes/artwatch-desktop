@@ -10,6 +10,30 @@ from store import accept, connect, next_scan
 
 
 class UpdateFlow(unittest.TestCase):
+    def test_history_detail_cached_and_shown_without_renotifying(self):
+        import json
+        from sources import work_details
+        db=connect(':memory:')
+        root=tk.Tk()
+        self.addCleanup(db.close)
+        self.addCleanup(root.destroy)
+        ui=Desktop(root,db)
+        db.execute("INSERT INTO rules(site,kind,query) VALUES('Pixiv','作者','11')")
+        def check(items,details):
+            rule=db.execute('SELECT * FROM rules').fetchone()
+            return accept(db,rule,next_scan(db,rule),Page(items,details=details),1000,900)
+        check([], {})
+        item=('12','作品','https://www.pixiv.net/artworks/12')
+        data=work_details({'user':{'name':'画师'},'page_count':8,'tags':[{'name':str(i)} for i in range(25)]})
+        self.assertEqual(check([item],{'12':data}),1)
+        self.assertEqual(check([item],{'12':data}),0)
+        ui.refresh()
+        ui.hist.selection_set(ui.hist.get_children()[0])
+        ui.history_details.show()
+        self.assertEqual(ui.hist.item(ui.hist.selection()[0],'values')[-2:],('画师','8'))
+        self.assertIn('24',ui.history_details.tags.get('1.0','end'))
+        self.assertEqual(json.loads(db.execute('SELECT detail FROM history').fetchone()[0]),data)
+
     def test_auto_round_and_saved_interval_in_settings(self):
         from tkinter import ttk
         from store import schedule_round, setting

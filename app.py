@@ -1,4 +1,5 @@
 import ctypes
+import json
 import os
 import queue
 import re
@@ -22,6 +23,7 @@ from accounts import FIELDS, cookie_header, protect, reveal
 from web_login import LOGIN, sign_in
 import pixiv_oauth
 from tag_editor import TagEditor
+from history_details import HistoryDetails
 
 
 def stamp(value):
@@ -85,7 +87,8 @@ class Desktop:
         ttk.Button(actions,text="移除",command=self.remove).pack(side="left")
         self.rules = self.table(sub, ("平台","类型","订阅条件","上次成功","检查状态"),(84,62,180,105,245))
         self.rules.bind("<<TreeviewSelect>>",lambda _:self.update_pause_button())
-        self.hist = self.table(hist, ("发现时间","平台","作品"),(125,85,560))
+        self.hist = self.table(hist, ("发现时间","平台","作品","作者","页数"),(105,80,375,150,55))
+        self.history_details=HistoryDetails(hist,self.hist,self.db)
         self.hist.bind("<Double-1>",lambda _:self.open_selected())
         ttk.Button(hist,text="打开所选作品",command=self.open_selected).pack(anchor="e",pady=(8,0))
         self.footer = ttk.Label(outer)
@@ -125,7 +128,8 @@ class Desktop:
         selected_history=self.hist.selection()
         self.hist.delete(*self.hist.get_children())
         for r in self.db.execute("SELECT rowid,* FROM history ORDER BY found DESC,rowid DESC LIMIT 500"):
-            self.hist.insert("","end",iid=str(r["rowid"]),values=(stamp(r["found"]),r["site"],r["title"]))
+            detail=json.loads(r["detail"] or "{}")
+            self.hist.insert("","end",iid=str(r["rowid"]),values=(stamp(r["found"]),r["site"],r["title"],detail.get("author") or "—",detail.get("pages") or "—"))
         if selected_history and self.hist.exists(selected_history[0]):
             self.hist.selection_set(selected_history[0])
         self.update_schedule_footer()
@@ -451,6 +455,7 @@ class Desktop:
 
     def tick(self):
         try:
+            self.history_details.poll()
             self.poll()
         finally:
             self.timer=self.root.after(800,self.tick)
