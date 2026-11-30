@@ -23,7 +23,12 @@ def verify(site, header, proxy):
     # Verify with the same HTTP client and login fields as the subscription worker.
     response = requests.get(CHECK[site], headers={"Cookie":header,"Referer":CHECK[site]},
                             proxies={"https":proxy} if proxy else None, allow_redirects=False, timeout=(8,16))
-    if response.status_code != 200:
+    if site=="ExHentai":
+        from gallery_session import ex_status
+        status = ex_status(response)
+        if status != "已验证":
+            raise ValueError(status)
+    elif response.status_code != 200:
         raise ValueError(f"{site} 未确认登录（HTTP {response.status_code}）。请检查账号访问权限或稍后重试。")
     if site == "Pixiv":
         data = response.json()
@@ -31,8 +36,7 @@ def verify(site, header, proxy):
             raise ValueError("Pixiv 未确认登录，请重新登录。")
     else:
         doc = BeautifulSoup(response.content,"html.parser")
-        marker = doc.select_one(".glink") if site=="ExHentai" else doc.find(string=lambda s:s and "Image Limits" in s)
-        if not marker:
+        if site=="E-Hentai" and not doc.find(string=lambda s:s and "Image Limits" in s):
             raise ValueError(f"账号已完成论坛登录，但未确认 {site} 访问权限。")
         # The gallery may issue an additional site-specific cookie on its first visit.
         fields = {piece.split("=",1)[0]:piece.split("=",1)[1] for piece in header.split("; ")}

@@ -222,7 +222,13 @@ class GalleryScan(unittest.TestCase):
             self.assertEqual(g.verify_ex_account(login,''),('已验证',login))
             read.assert_called_once_with(g.PREFIX+'a'*32,'ExHentai',g.CHECK['ExHentai'],'')
             response._content=b'<html></html>'
-            self.assertEqual(g.verify_ex_account(login,''),('未确认访问权限',None))
+            self.assertEqual(g.verify_ex_account(login,''),('里站返回空白页',None))
+            response._content=b'<input name="f_search">No hits found'
+            self.assertEqual(g.verify_ex_account(login,''),('已验证',login))
+            response._content=b'<input type="password">'
+            self.assertIn('登录',g.verify_ex_account(login,'')[0])
+            response.status_code=403
+            self.assertIn('403',g.verify_ex_account(login,'')[0])
             read.side_effect=TimeoutError()
             self.assertIn('待验证',g.verify_ex_account(login,'')[0])
 

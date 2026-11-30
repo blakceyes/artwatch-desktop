@@ -104,14 +104,32 @@ def share_gallery_login(context):
                                   httpOnly=True,secure=True) for c in identity.values()])
 
 
+def ex_status(response):
+    if response.headers.get('cf-mitigated','').lower()=='challenge':
+        return '站点要求浏览器验证'
+    if response.status_code==401 or response.is_redirect:
+        return '待验证（需确认登录）'
+    if response.status_code!=200:
+        return f'待验证（HTTP {response.status_code}）'
+    if response.headers.get('Content-Type','').lower().startswith('image/'):
+        return '里站仅返回图片'
+    page=BeautifulSoup(response.content,'html.parser')
+    if page.select_one('input[type=password]'):
+        return '待验证（需确认登录）'
+    if page.select_one('.glink') or (page.select_one('input[name=f_search]') and
+            (page.select_one('.itg') or 'No hits found' in page.get_text(' ',strip=True))):
+        return '已验证'
+    if not page.get_text(strip=True) and not page.select_one('img,script,iframe,form,svg,canvas,video'):
+        return '里站返回空白页'
+    return '未识别里站页面'
+
+
 def check_ex(reference,proxy):
     try:
         response=read_page(reference,'ExHentai',CHECK['ExHentai'],proxy)
-        if verified('ExHentai',response):
-            return '已验证'
-        if response.status_code==200:
-            return '未确认访问权限'
-        return f'待验证（HTTP {response.status_code}）'
+        return ex_status(response)
+    except TimeoutError:
+        return '待验证（连接超时）'
     except Exception:
         return '待验证（网络或浏览器错误）'
 
@@ -124,8 +142,8 @@ def verify_ex_account(encrypted,proxy):
     from web_login import verify
     try:
         return '已验证',verify('ExHentai',reference,proxy)
-    except ValueError:
-        return '未确认访问权限',None
+    except ValueError as error:
+        return str(error),None
     except requests.RequestException:
         return '待验证（网络错误）',None
 
@@ -135,7 +153,7 @@ def verified(site,response):
         return False
     doc=BeautifulSoup(response.content,'html.parser')
     if site=='ExHentai':
-        return bool(doc.select_one('.glink'))
+        return ex_status(response)=='已验证'
     path=urlsplit(response.url or '')
     return (path.hostname=='e-hentai.org' and path.path=='/home.php'
             and not doc.select_one('input[type=password]')
