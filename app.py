@@ -317,23 +317,36 @@ class Desktop:
         win.title(f"{site} 网页登录")
         win.transient(parent)
         win.grab_set()
+        old_status=status.get()
         prompt=("请在默认浏览器完成 Pixiv 登录。\n若浏览器显示「表单不安全」，请返回并取消本次登录。"
-                if oauth else f"请在专用窗口登录并保持登录，确认能打开 {site}。\n然后关闭整个专用窗口，ArtWatch 会在后台验证并保存。")
-        ttk.Label(win,text=prompt,padding=18).pack()
+                if oauth else f"请在专用窗口登录 {site}。看到已登录后，回到此处点「我已登录，立即验证」。\n验证会关闭这个专用窗口。")
+        prompt_var=tk.StringVar(win,value=prompt)
+        ttk.Label(win,textvariable=prompt_var,padding=18).pack()
         cancel=threading.Event()
+        finish=threading.Event()
+        phases=queue.Queue()
         results=queue.Queue()
+        status.set(site+" · 等待登录")
         def close():
             cancel.set()
+            status.set(old_status)
             win.destroy()
             if parent.winfo_exists():
                 parent.grab_set()
         win.protocol("WM_DELETE_WINDOW",close)
+        if not oauth:
+            def verify_now():
+                verify_button.configure(state="disabled")
+                prompt_var.set("正在关闭专用窗口并验证登录…")
+                status.set(site+" · 验证中")
+                finish.set()
+            verify_button=ttk.Button(win,text="我已登录，立即验证",command=verify_now)
+            verify_button.pack(pady=4)
         ttk.Button(win,text="取消",command=close).pack(pady=(0,12))
         def worker():
             try:
-                encrypted=pixiv_oauth.authorize(proxy,cancel) if oauth else gallery_session.login(site,proxy,cancel)
+                encrypted=pixiv_oauth.authorize(proxy,cancel) if oauth else gallery_session.login(site,proxy,cancel,finish,phases.put)
                 if cancel.is_set() and encrypted and not oauth:
-                    self.retire_gallery_profile(encrypted)
                     return
                 results.put((encrypted,None))
             except ValueError as error:
@@ -341,6 +354,10 @@ class Desktop:
             except Exception:
                 results.put((None,"无法验证登录，请检查网络或代理设置。"))
         def check():
+            if not phases.empty():
+                prompt_var.set(phases.get_nowait())
+                status.set(site+" · 验证中")
+                verify_button.configure(state="disabled")
             try:
                 encrypted,error=results.get_nowait()
             except queue.Empty:
@@ -358,7 +375,9 @@ class Desktop:
                     self.db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)",(pixiv_oauth.SESSION_KEY if oauth else "account:"+site,encrypted))
                     self.db.execute("UPDATE rules SET due=0 WHERE site=?",(site,))
                 if not oauth:
-                    self.retire_gallery_profile(previous)
+                    gallery_session.mark_saved(site,reveal(encrypted))
+                    if previous and reveal(previous)!=reveal(encrypted):
+                        self.retire_gallery_profile(previous)
                 clear.set(False)
                 status.set(site+" · 已验证")
                 self.refresh()

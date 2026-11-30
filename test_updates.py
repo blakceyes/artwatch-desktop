@@ -209,6 +209,39 @@ class UpdateFlow(unittest.TestCase):
 
 
 class GalleryScan(unittest.TestCase):
+    def test_gallery_verify_retry_reuses_profile_and_finishes_explicitly(self):
+        import threading
+        from requests import Response
+        from accounts import reveal
+        import gallery_session as g
+        finish=threading.Event()
+        finish.set()
+        cancel=threading.Event()
+        progress=[]
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ",{"LOCALAPPDATA":tmp}), \
+             patch.object(g,"default_browser",return_value=Path("msedge.exe")), \
+             patch.object(g.subprocess,"Popen") as launch, patch.object(g,"visible_windows",return_value=[22]), \
+             patch.object(g,"close_login_windows") as close, patch.object(g,"read_page") as read:
+            launch.return_value.poll.return_value=None
+            response=Response()
+            response.status_code=200
+            response.url='https://forums.e-hentai.org/index.php'
+            response._content=b'Logged in as: test'
+            read.return_value=response
+            with self.assertRaisesRegex(ValueError,'访问权限'):
+                g.login('E-Hentai','',cancel,finish,progress.append)
+            pending=g.pending_profile('E-Hentai')
+            response.url=g.CHECK['E-Hentai']
+            response._content=b'<h1>Image Limits</h1>'
+            reference=reveal(g.login('E-Hentai','',cancel,finish,progress.append))
+            self.assertEqual(reference,g.PREFIX+pending)
+            self.assertEqual(close.call_count,2)
+            self.assertIn(g.CHECK['E-Hentai'],launch.call_args.args[0])
+            self.assertIn('正在验证画廊访问…',progress)
+            g.mark_saved('E-Hentai',reference)
+            self.assertFalse(g.pending_file('E-Hentai').exists())
+            self.assertTrue(g.directory(pending).is_dir())
+
     @patch('gallery_session.read_page')
     @patch('sources.requests.get')
     def test_private_profile_handles_both_gallery_lists_and_details(self,ordinary,reader):

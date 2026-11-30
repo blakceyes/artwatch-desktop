@@ -93,43 +93,94 @@ def verified(site,response):
     doc=BeautifulSoup(response.content,'html.parser')
     if site=='ExHentai':
         return bool(doc.select_one('.glink'))
-    return 'Image Limits' in doc.get_text(' ',strip=True) and not doc.select_one('input[type=password]')
+    path=urlsplit(response.url or '')
+    return (path.hostname=='e-hentai.org' and path.path=='/home.php'
+            and not doc.select_one('input[type=password]')
+            and bool(re.search(r'\b(image limits?|image points|reset (?:cost|limit))\b',doc.get_text(' ',strip=True),re.I)))
 
 
-def login(site, proxy, cancel):
-    browser=default_browser()
+def pending_file(site):
+    return directory('0'*32).parent / {'E-Hentai':'pending-eh','ExHentai':'pending-ex'}[site]
+
+
+def pending_profile(site):
+    marker=pending_file(site)
+    if marker.exists():
+        key=marker.read_text(encoding='ascii').strip()
+        if re.fullmatch(r'[a-f0-9]{32}',key) and directory(key).is_dir():
+            return key
     key=uuid.uuid4().hex
+    directory(key).mkdir(parents=True)
+    temp=marker.with_suffix('.tmp')
+    temp.write_text(key,encoding='ascii')
+    temp.replace(marker)
+    return key
+
+
+def mark_saved(site, reference):
+    marker=pending_file(site)
+    if marker.exists() and PREFIX+marker.read_text(encoding='ascii').strip()==reference:
+        marker.unlink(missing_ok=True)
+
+
+def visible_windows(pid):
+    import win32gui, win32process
+    windows=[]
+    def collect(hwnd,_):
+        if (win32process.GetWindowThreadProcessId(hwnd)[1]==pid and win32gui.IsWindowVisible(hwnd)
+                and win32gui.GetClassName(hwnd)=='Chrome_WidgetWin_1'):
+            windows.append(hwnd)
+        return True
+    win32gui.EnumWindows(collect,None)
+    return windows
+
+
+def close_login_windows(pid):
+    import win32gui, win32con
+    for hwnd in visible_windows(pid):
+        win32gui.PostMessage(hwnd,win32con.WM_CLOSE,0,0)
+
+
+def login(site, proxy, cancel, finish, progress):
+    browser=default_browser()
+    key=pending_profile(site)
     profile=directory(key)
-    profile.mkdir(parents=True)
     reference=PREFIX+key
-    saved=False
+    browser_file=profile/'browser.txt'
+    if browser_file.exists() and Path(browser_file.read_text(encoding='utf-8')).is_file():
+        browser=Path(browser_file.read_text(encoding='utf-8'))
+        if browser.name.lower() not in BROWSERS:
+            raise ValueError("无法识别登录资料的浏览器")
+    browser_file.write_text(str(browser),encoding='utf-8')
+    args=[str(browser),f"--user-data-dir={profile/'data'}","--no-first-run","--no-default-browser-check",
+          "--disable-background-mode","--new-window"]
+    if proxy:
+        args.append("--proxy-server="+proxy)
+    # The site's protected home page supplies the correct post-login return target.
+    args.append(CHECK['E-Hentai'])
+    if site=='ExHentai':
+        args.append(CHECK[site])
+    proc=subprocess.Popen(args)
+    had_window=False
+    while proc.poll() is None:
+        windows=visible_windows(proc.pid)
+        if cancel.is_set() or (finish.is_set() and windows):
+            close_login_windows(proc.pid)
+            break
+        if had_window and not windows:
+            break
+        had_window=had_window or bool(windows)
+        cancel.wait(.25)
+    if cancel.is_set():
+        return None
+    progress("正在验证画廊访问…")
     try:
-        (profile/'browser.txt').write_text(str(browser),encoding='utf-8')
-        args=[str(browser),f"--user-data-dir={profile/'data'}","--no-first-run","--no-default-browser-check",
-              "--disable-background-mode","--new-window"]
-        if proxy:
-            args.append("--proxy-server="+proxy)
-        args.append("https://e-hentai.org/bounce_login.php")
-        if site=='ExHentai':
-            args.append(CHECK[site])
-        proc=subprocess.Popen(args)
-        while proc.poll() is None:
-            if cancel.wait(.4):
-                # Only the newly created dedicated browser receives the close request.
-                import win32gui, win32process, win32con
-                def close_window(hwnd, unused):
-                    if win32process.GetWindowThreadProcessId(hwnd)[1]==proc.pid:
-                        win32gui.PostMessage(hwnd,win32con.WM_CLOSE,0,0)
-                    return True
-                win32gui.EnumWindows(close_window,None)
-                proc.wait(timeout=10)
-                return None
-        if cancel.is_set():
-            return None
-        if not verified(site,read_page(reference,site,CHECK[site],proxy)):
-            raise ValueError(f"关闭窗口后未确认 {site} 登录。请开启保持登录，并在专用窗口确认能打开目标站点。")
-        saved=True
-        return protect(reference)
-    finally:
-        if not saved:
-            discard(reference)
+        proc.wait(timeout=12)
+    except subprocess.TimeoutExpired:
+        raise ValueError("专用浏览器仍在使用登录资料。请关闭它的所有窗口，再点默认浏览器登录重试。资料已保留。") from None
+    response=read_page(reference,site,CHECK[site],proxy)
+    if not verified(site,response):
+        if response.status_code==401:
+            raise ValueError(f"{site} 仍将验证请求转到登录页。已保留专用窗口资料，请重试并确认登录后能打开目标画廊。")
+        raise ValueError(f"尚未确认 {site} 的账号访问权限（HTTP {response.status_code}）。专用窗口资料已保留，可重试验证。")
+    return protect(reference)
