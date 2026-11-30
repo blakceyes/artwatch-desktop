@@ -263,7 +263,8 @@ class Desktop:
         win.title(f"{site} 网页登录")
         win.transient(parent)
         win.grab_set()
-        prompt="请在默认浏览器登录。浏览器询问是否打开 pixiv 时，请选择打开。" if oauth else "请在新打开的 Edge 窗口完成站点登录。验证成功后会自动保存。"
+        prompt=("请在默认浏览器完成 Pixiv 登录。\n若浏览器显示「表单不安全」，请返回并取消本次登录。"
+                if oauth else "请在新打开的 Edge 窗口完成站点登录。验证成功后会自动保存。")
         ttk.Label(win,text=prompt,padding=18).pack()
         cancel=threading.Event()
         results=queue.Queue()

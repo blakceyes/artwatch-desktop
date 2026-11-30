@@ -7,6 +7,24 @@ from store import accept, connect, next_scan
 
 
 class BackgroundLogin(unittest.TestCase):
+    @patch("pixiv_oauth.get_environ_proxies")
+    def test_login_and_checks_share_windows_proxy(self, system):
+        from pixiv_oauth import network_proxy
+        system.return_value={"https":"http://127.0.0.1:7897"}
+        for args in (["auth","login"],["search"],["user","novels"]):
+            self.assertEqual(network_proxy("",args),"http://127.0.0.1:7897")
+        system.reset_mock()
+        self.assertEqual(network_proxy("http://localhost:8080",["search"]),"http://localhost:8080")
+        self.assertEqual(network_proxy("",["whoami"]),"")
+        system.assert_not_called()
+
+    def test_callback_diagnostics_exclude_sensitive_url(self):
+        from types import SimpleNamespace
+        from pixiv_oauth import result
+        with self.assertRaisesRegex(ValueError,"HTTP 400") as raised:
+            result(SimpleNamespace(returncode=1),b"",b"login url example?state=429\nerror: HTTP status 400: secret-test")
+        self.assertNotIn("secret-test",str(raised.exception))
+
     @patch("pixiv_oauth.run")
     def test_login_baseline_then_new_work_without_browser(self, run):
         cancel = threading.Event()

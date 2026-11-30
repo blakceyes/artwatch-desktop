@@ -1,8 +1,10 @@
 """Use the bundled pixiv-cli for interactive OAuth and authenticated subscriptions."""
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
+from requests.utils import get_environ_proxies, select_proxy
 
 from sources import Page, SitePause, required_rating
 
@@ -21,20 +23,36 @@ def executable():
     return str(path)
 
 
+def network_proxy(explicit, args):
+    if args[0] == "whoami":
+        return ""
+    target = "https://oauth.secure.pixiv.net/auth/token" if args[:2] == ["auth", "login"] else "https://app-api.pixiv.net/"
+    return explicit or select_proxy(target, get_environ_proxies(target)) or ""
+
+
 def result(proc, stdout, stderr):
     if proc.returncode:
-        error = stderr.lower()
-        if b"429" in error or b"rate limit" in error:
+        lines = stderr.decode("utf-8", errors="replace").strip().splitlines()
+        error = lines[-1].casefold() if lines else ""
+        if "429" in error or "rate limit" in error or "限流" in error:
             raise SitePause("Pixiv 暂停请求", 900)
-        if b"not logged in" in error or b"invalid_grant" in error or b"401" in error:
+        if "invalid_grant" in error:
+            raise ValueError("Pixiv 拒绝了本次授权码，请关闭旧页并从 ArtWatch 发起新登录。")
+        if any(word in error for word in ("not logged in", "401", "未登录")):
             raise ValueError("Pixiv 登录已失效，请在设置中重新连接账号")
-        if b"timeout" in error or b"deadline" in error:
-            raise ValueError("Pixiv 连接超时，请检查网络或代理后重试")
-        raise ValueError("Pixiv 操作失败，请检查代理和浏览器授权结果后重试")
+        if any(word in error for word in ("timeout", "timed out", "deadline", "超时", "actively refused", "connectex", "connection refused", "连接失败")):
+            raise ValueError("Pixiv 连接超时或连接被拒绝，请检查系统代理或设置里的代理地址。")
+        if any(word in error for word in ("x509", "certificate", "证书")):
+            raise ValueError("无法验证 Pixiv 的 HTTPS 证书，请检查网络。")
+        status = re.search(r"(?:http(?:/[\d.]+)?|status(?: code)?|状态码)[^\d]{0,12}([45]\d\d)\b", error)
+        if status:
+            raise ValueError(f"Pixiv 请求返回 HTTP {status[1]}，请检查账号授权。")
+        raise ValueError(f"Pixiv 组件未完成操作（退出码 {proc.returncode}），未能确认具体原因。")
     return json.loads(stdout)
 
 
 def run(args, proxy="", cancel=None):
+    proxy = network_proxy(proxy, args)
     options = ["--json"]
     if proxy:
         options.extend(["--proxy", proxy])
