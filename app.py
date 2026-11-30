@@ -18,7 +18,7 @@ import requests
 from sources import SitePause, fetch
 from store import accept, connect, next_scan, setting
 from accounts import FIELDS, cookie_header, protect, reveal
-from web_login import sign_in
+from web_login import LOGIN, sign_in
 
 
 def stamp(value):
@@ -192,7 +192,8 @@ class Desktop:
             stored=bool(setting(self.db,"account:"+site,""))
             status[site]=tk.StringVar(value=site+(" · 已保存" if stored else " · 未登录"))
             ttk.Label(row,textvariable=status[site],width=23).pack(side="left")
-            ttk.Button(row,text="网页登录",command=lambda s=site:self.browser_login(win,s,proxy.get().strip(),status[s],deletions[s])).pack(side="left")
+            ttk.Button(row,text="默认浏览器打开官网",command=lambda s=site:self.open_login_site(win,s)).pack(side="left")
+            ttk.Button(row,text="独立 Edge 登录",command=lambda s=site:self.browser_login(win,s,proxy.get().strip(),status[s],deletions[s])).pack(side="left")
             field=ttk.Frame(advanced)
             field.pack(fill="x",pady=2)
             ttk.Label(field,text=site,width=13).pack(side="left")
@@ -200,6 +201,7 @@ class Desktop:
             entries[site].pack(side="left")
             deletions[site]=tk.BooleanVar()
             ttk.Checkbutton(row,text="清除",variable=deletions[site]).pack(side="left")
+        ttk.Label(p,text="使用默认浏览器登录后，后台订阅仍需导入站点 Cookie。").pack(anchor="w",pady=(6,0))
         def toggle_manual():
             if advanced.winfo_manager():
                 advanced.pack_forget()
@@ -233,6 +235,12 @@ class Desktop:
             self.refresh()
         save_button=ttk.Button(p,text="保存",command=save)
         save_button.pack(anchor="e")
+
+    def open_login_site(self,parent,site):
+        try:
+            os.startfile(LOGIN[site])
+        except OSError:
+            messagebox.showerror("打开官网","Windows 无法打开登录页，请检查 HTTPS 的默认浏览器设置。",parent=parent)
 
     def browser_login(self,parent,site,proxy,status,clear):
         if proxy and (urlsplit(proxy).scheme not in ("http","https") or not urlsplit(proxy).hostname):

@@ -113,7 +113,7 @@ def fetch(site, kind, query, proxy, stream, cursor, cookie):
         else:
             rating = required_rating(query)
             if rating is not None and not cookie:
-                raise ValueError("需要 Pixiv 登录 · 请在设置中点击「网页登录」")
+                raise ValueError("需要 Pixiv 登录 · 请在设置中连接账号")
             url = f"{base}/ajax/search/{stream}/{quote(query, safe='')}"
             params = dict(word=query, order="date_d", s_mode="s_tag_full", mode="r18" if rating else "all", p=int(cursor or 1))
     else:
