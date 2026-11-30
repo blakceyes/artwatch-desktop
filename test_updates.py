@@ -184,18 +184,25 @@ class UpdateFlow(unittest.TestCase):
                 finish(1,items)
                 finish(2,items)
                 self.assertIsNone(ui.banner)
-                root.iconify()
-                root.update()
+                root.withdraw()
+                # Exercise the real window lifecycle without a visible desktop alert.
+                toplevel=tk.Toplevel
+                def invisible_window(*args,**kwargs):
+                    window=toplevel(*args,**kwargs)
+                    window.withdraw()
+                    window.attributes("-alpha",0)
+                    return window
                 items.append(("2","模拟新作","https://www.pixiv.net/artworks/2"))
                 import winsound
-                with patch("app.winsound.PlaySound",wraps=winsound.PlaySound) as sound:
+                with patch("app.winsound.PlaySound") as sound, patch("app.tk.Toplevel",side_effect=invisible_window):
                     finish(1,items)
                     root.update()
                     self.assertTrue(ui.banner.winfo_ismapped())
+                    self.assertEqual(ui.banner.attributes("-alpha"),0.0)
                     self.assertTrue(ui.banner.attributes("-topmost"))
                     finish(2,items)
                     finish(1,items)
-                    sound.assert_called_once()
+                    sound.assert_called_once_with("SystemNotification",winsound.SND_ALIAS | winsound.SND_ASYNC)
                 finish(1,[],SitePause("模拟限流",7200))
                 self.assertEqual(db.execute("SELECT count(*) FROM history").fetchone()[0],1)
                 self.assertEqual(db.execute("SELECT note FROM sites").fetchone()[0],"模拟限流")

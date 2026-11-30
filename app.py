@@ -504,6 +504,7 @@ class Desktop:
         if self.banner and self.banner.winfo_exists():
             self.banner.destroy()
         w=tk.Toplevel(self.root)
+        w.withdraw()
         self.banner=w
         w.overrideredirect(True)
         w.attributes("-topmost",True)
@@ -522,6 +523,7 @@ class Desktop:
         ttk.Button(buttons,text="关闭",command=w.destroy).pack(side="left")
         w.update_idletasks()
         w.geometry(f"+{max(0,w.winfo_screenwidth()-w.winfo_width()-24)}+{max(0,w.winfo_screenheight()-w.winfo_height()-72)}")
+        w.deiconify()
         w.after(15000,w.destroy)
         winsound.PlaySound("SystemNotification", winsound.SND_ALIAS | winsound.SND_ASYNC)
 
