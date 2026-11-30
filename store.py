@@ -1,5 +1,5 @@
 import sqlite3
-import time
+import json
 
 
 def connect(path):
@@ -17,21 +17,58 @@ def connect(path):
             pending INTEGER DEFAULT 1, PRIMARY KEY(site,work));
         CREATE TABLE IF NOT EXISTS sites(site TEXT PRIMARY KEY, due INTEGER, note TEXT);
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS scans(
+            rule INTEGER REFERENCES rules(id) ON DELETE CASCADE, stream TEXT, due INTEGER DEFAULT 0,
+            anchor TEXT, head TEXT DEFAULT '[]', cursor TEXT DEFAULT '', warning TEXT DEFAULT '',
+            PRIMARY KEY(rule,stream));
     """)
     return db
 
 
-def accept(db, rule, items, now, interval):
+def next_scan(db, rule):
+    streams = ("artworks","novels") if rule["site"]=="Pixiv" and rule["kind"]=="标签组合" else ("main",)
+    with db:
+        for stream in streams:
+            db.execute("INSERT OR IGNORE INTO scans(rule,stream) VALUES(?,?)",(rule["id"],stream))
+    return db.execute("SELECT * FROM scans WHERE rule=? ORDER BY due,stream LIMIT 1",(rule["id"],)).fetchone()
+
+
+def accept(db, rule, scan, page, now, interval):
+    items = page.items
+    keys = [item[0] for item in items]
+    anchor = json.loads(scan["anchor"]) if scan["anchor"] is not None else None
+    legacy = anchor is None and rule["ready"] and scan["stream"] != "novels"
+    if legacy:
+        anchor = [r[0] for r in db.execute("SELECT work FROM seen WHERE rule=?",(rule["id"],))]
+    overlap = set(anchor or ()).intersection(keys)
+    more = bool(anchor is not None and not overlap and page.cursor)
+    if more and scan["cursor"] == page.cursor:
+        raise ValueError("站点返回重复翻页位置")
+    head = scan["head"] if scan["cursor"] else json.dumps(keys)
+    warning = "达到站点翻页上限，部分更新可能缺失" if anchor is not None and not overlap and page.limited else ""
+    boundary = max((i for i,k in enumerate(keys) if k in overlap), default=len(items))
     count = 0
     with db:
-        for work, title, url in items:
+        for index,(work, title, url) in enumerate(items):
             inserted = db.execute("INSERT OR IGNORE INTO seen VALUES(?,?)", (rule["id"],work)).rowcount
-            if inserted and rule["ready"]:
+            announce = anchor is not None and (index <= boundary or rule["kind"]=="作者" and rule["site"]=="Pixiv")
+            if legacy and work.startswith("n:"):
+                announce = False
+            if inserted and announce:
+                if rule["site"] in ("E-Hentai","ExHentai") and db.execute(
+                    "SELECT 1 FROM history WHERE site IN ('E-Hentai','ExHentai') AND work=?", (work,)
+                ).fetchone():
+                    continue
                 count += db.execute("INSERT OR IGNORE INTO history(site,work,title,url,found) VALUES(?,?,?,?,?)",
                                     (rule["site"],work,title,url,now)).rowcount
-        status = f"已建立基线 · {len(items)} 件" if not rule["ready"] else f"新增 {count} 件 · 本次读到 {len(items)} 件"
-        db.execute("UPDATE rules SET ready=1,last_ok=?,due=?,status=?,failures=0 WHERE id=?",
-                   (now,now+interval,status,rule["id"]))
+        due = now if more else now + interval
+        db.execute("""UPDATE scans SET anchor=?,head=?,cursor=?,due=?,warning=? WHERE rule=? AND stream=?""",
+                   (json.dumps(anchor) if more else head,head,page.cursor if more else "",due,warning,rule["id"],scan["stream"]))
+        earliest,ready = db.execute("SELECT MIN(due),MIN(anchor IS NOT NULL) FROM scans WHERE rule=?",(rule["id"],)).fetchone()
+        status = "正在补查后续页面" if more else f"本页新增 {count} 件 · 读到 {len(items)} 件"
+        alerts = db.execute("SELECT warning FROM scans WHERE rule=? AND warning<>'' LIMIT 1",(rule["id"],)).fetchone()
+        db.execute("UPDATE rules SET ready=?,last_ok=?,due=?,status=?,failures=0 WHERE id=?",
+                   (ready,now if not more else rule["last_ok"],earliest,alerts[0] if alerts else status,rule["id"]))
     return count
 
 

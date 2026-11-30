@@ -2,7 +2,8 @@ import re
 import time
 from datetime import timezone
 from email.utils import parsedate_to_datetime
-from urllib.parse import quote
+from dataclasses import dataclass
+from urllib.parse import parse_qs, quote, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -55,7 +56,7 @@ def pixiv_works(body, kind):
     return result
 
 
-def galleries(html):
+def gallery_page(html, base):
     soup = BeautifulSoup(html, "html.parser")
     words = soup.get_text(" ", strip=True)
     if re.search(r"temporarily banned|excessive pageloads|opening pages too fast", words, re.I):
@@ -68,33 +69,81 @@ def galleries(html):
         if anchor is None and label.name == "a":
             anchor = label
         href = anchor.get("href", "") if anchor else ""
-        match = re.fullmatch(r"(?:https://e-hentai\.org)?/g/(\d+)/([0-9a-fA-F]+)/?", href)
+        match = re.fullmatch(r"(?:" + re.escape(base) + r")?/g/(\d+)/([0-9a-fA-F]+)/?", href)
         if match:
             i, token = match.groups()
-            items[i] = (i, label.get_text(" ", strip=True), f"https://e-hentai.org/g/{i}/{token}/")
+            items[i] = (i, label.get_text(" ", strip=True), f"{base}/g/{i}/{token}/")
     if not items and not (soup.select_one('input[name="f_search"]') and "No hits found" in words):
         raise ValueError("无法识别搜索列表，请检查站点是否要求登录或验证")
-    return list(items.values())
+    link = soup.select_one("a#unext[href], a#dnext[href]")
+    cursor = ""
+    if link:
+        cursor = parse_qs(urlsplit(link["href"]).query).get("next", [""])[0]
+        if not cursor.isdecimal():
+            raise ValueError("下一页地址已变化")
+    return Page(list(items.values()), cursor)
 
 
-def fetch(site, kind, query, proxy):
+@dataclass
+class Page:
+    items: list
+    cursor: str = ""
+    limited: bool = False
+
+
+def fetch(site, kind, query, proxy, stream, cursor, cookie):
     params = {}
     if site == "Pixiv":
         base = "https://www.pixiv.net"
         if kind == "作者":
             url = f"{base}/ajax/user/{query}/profile/all"
         else:
-            url = f"{base}/ajax/search/artworks/{quote(query, safe='')}"
-            params = dict(word=query, order="date_d", s_mode="s_tag_full", mode="all", p=1)
+            url = f"{base}/ajax/search/{stream}/{quote(query, safe='')}"
+            params = dict(word=query, order="date_d", s_mode="s_tag_full", mode="all", p=int(cursor or 1))
     else:
-        base = "https://e-hentai.org"
+        base = {"E-Hentai":"https://e-hentai.org", "ExHentai":"https://exhentai.org"}[site]
+        if site == "ExHentai" and not cookie:
+            raise ValueError("请在设置中添加 ExHentai 登录信息")
         url = base + "/"
         term = 'artist:"' + query + '$"' if kind == "作者" else query
-        params = {"f_search": term}
-    response = requests.get(url, params=params, headers={"Referer": base + "/", "User-Agent": "ArtWatch/0.1 (personal update notifier)"},
+        params = {} if kind == "全部新作" else {"f_search": term}
+        if cursor:
+            params["next"] = cursor
+    headers = {"Referer": base + "/", "User-Agent": "ArtWatch/0.2 (personal update notifier)"}
+    if cookie:
+        headers["Cookie"] = cookie
+    response = requests.get(url, params=params, headers=headers, allow_redirects=False,
                             proxies={"https": proxy} if proxy else None, timeout=(8, 16))
+    if response.is_redirect or response.status_code == 401:
+        raise ValueError("站点要求重新登录，请更新登录信息")
     if response.status_code in (403, 429, 503):
         raise SitePause(f"站点返回 HTTP {response.status_code}", retry_delay(response.headers.get("Retry-After")))
     response.raise_for_status()
-    return pixiv_works(pixiv_body(response), kind) if site == "Pixiv" else galleries(response.content)
+    if site != "Pixiv":
+        return gallery_page(response.content, base)
+    body = pixiv_body(response)
+    if kind == "作者":
+        works = pixiv_works(body, kind)
+        novels = body["novels"]
+        if not isinstance(novels, dict) and novels != []:
+            raise ValueError("小说目录格式已变化")
+        works.extend(novel(str(i), "") for i in novels)
+        return Page(works)
+    group = body["novel" if stream == "novels" else "illustManga"]
+    if stream == "novels":
+        works = [novel(str(i["id"]), i.get("title")) for i in group["data"] if not i.get("isAdContainer")]
+    else:
+        works = pixiv_works(body, kind)
+    number = int(cursor or 1)
+    last = int(group["lastPage"])
+    again = str(number + 1) if number < last else ""
+    page_size = 30 if stream == "novels" else 60
+    limited = number == last and int(group["total"]) > last * page_size
+    return Page(works, again, limited)
+
+
+def novel(i, title):
+    if not i.isdecimal():
+        raise ValueError("小说编号异常")
+    return f"n:{i}", title or f"小说 #{i}", f"https://www.pixiv.net/novel/show.php?id={i}"
 

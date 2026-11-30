@@ -5,8 +5,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app import Desktop
-from sources import SitePause
-from store import connect
+from sources import Page, SitePause, fetch
+from store import accept, connect, next_scan
 
 
 class UpdateFlow(unittest.TestCase):
@@ -21,7 +21,8 @@ class UpdateFlow(unittest.TestCase):
                 items=[("1","旧作","https://www.pixiv.net/artworks/1")]
                 def finish(rule, data, error=None):
                     ui.active=rule
-                    ui.results.put((data,error))
+                    ui.scan=next_scan(db,db.execute("SELECT * FROM rules WHERE id=?",(rule,)).fetchone())
+                    ui.results.put((Page(data),error))
                     db.execute("INSERT OR REPLACE INTO sites VALUES('Pixiv',9999999999,'')")
                     ui.poll()
                 finish(1,items)
@@ -49,6 +50,53 @@ class UpdateFlow(unittest.TestCase):
             finally:
                 root.destroy()
                 db.close()
+
+
+class GalleryScan(unittest.TestCase):
+    def test_resume_and_deduplicate_across_galleries(self):
+        db=connect(":memory:")
+        self.addCleanup(db.close)
+        for site in ("ExHentai","E-Hentai"):
+            db.execute("INSERT INTO rules(site,kind,query) VALUES(?,'全部新作','全部新作')",(site,))
+        def page(rule_id,ids,cursor=""):
+            rule=db.execute("SELECT * FROM rules WHERE id=?",(rule_id,)).fetchone()
+            scan=next_scan(db,rule)
+            result=Page([(i,"作品 "+i,"https://example.org/"+i) for i in ids],cursor)
+            return accept(db,rule,scan,result,123,900)
+        self.assertEqual(page(1,["2","1"],"next"),0)
+        self.assertEqual(page(2,["2","1"],"next"),0)
+        self.assertEqual(page(1,["6","5"],"5"),2)
+        self.assertEqual(db.execute("SELECT cursor FROM scans WHERE rule=1").fetchone()[0],"5")
+        self.assertEqual(page(1,["4","3"],"3"),2)
+        self.assertEqual(page(1,["2","1"],"1"),0)
+        self.assertEqual(db.execute("SELECT cursor FROM scans WHERE rule=1").fetchone()[0],"")
+        self.assertEqual(page(2,["6","2"],"2"),0)
+        self.assertEqual(db.execute("SELECT count(*) FROM history").fetchone()[0],4)
+
+    @patch("sources.requests.get")
+    def test_exhentai_login_scope_and_pagination(self,get):
+        from accounts import cookie_header, protect, reveal
+        from requests import Response
+        cookie=cookie_header("ExHentai","ipb_member_id=demo; ipb_pass_hash=demo; igneous=demo; unrelated=drop")
+        self.assertNotIn("unrelated",cookie)
+        self.assertEqual(reveal(protect(cookie)),cookie)
+        with self.assertRaisesRegex(ValueError,"登录"):
+            fetch("ExHentai","全部新作","","","main","","")
+        get.assert_not_called()
+        res=Response()
+        res.status_code=200
+        res._content=b'<a href="https://exhentai.org/g/3/abc/"><div class="glink">demo</div></a><a id="unext" href="/?next=3">Next</a>'
+        get.return_value=res
+        page=fetch("ExHentai","全部新作","","","main","7",cookie)
+        self.assertEqual(page.cursor,"3")
+        self.assertEqual(page.items[0][2],"https://exhentai.org/g/3/abc/")
+        self.assertEqual(get.call_args.args,("https://exhentai.org/",))
+        self.assertFalse(get.call_args.kwargs["allow_redirects"])
+        self.assertEqual(get.call_args.kwargs["params"],{"next":"7"})
+        res.status_code=302
+        res.headers["Location"]="https://example.org/"
+        with self.assertRaisesRegex(ValueError,"登录"):
+            fetch("ExHentai","全部新作","","","main","",cookie)
 
 
 if __name__=="__main__":

@@ -16,7 +16,8 @@ from urllib.parse import urlsplit
 import requests
 
 from sources import SitePause, fetch
-from store import accept, connect, setting
+from store import accept, connect, next_scan, setting
+from accounts import FIELDS, cookie_header, protect, reveal
 
 
 def stamp(value):
@@ -36,6 +37,7 @@ class Desktop:
         self.root, self.db = root, db
         self.results = queue.Queue()
         self.active = None
+        self.scan = None
         self.banner = None
         root.title("ArtWatch · 作品订阅")
         root.geometry("950x610")
@@ -126,19 +128,29 @@ class Desktop:
         kind=tk.StringVar(value="作者")
         ttk.Label(p,text="平台").grid(row=0,column=0,sticky="w")
         ttk.Label(p,text="追踪方式").grid(row=0,column=1,sticky="w")
-        for col,var,options in [(0,site,("Pixiv","E-Hentai")),(1,kind,("作者","标签组合"))]:
-            ttk.Combobox(p,textvariable=var,values=options,state="readonly",width=20).grid(row=1,column=col,sticky="ew",padx=(0,6),pady=(4,12))
+        for col,var,options in [(0,site,(*FIELDS,"E-Hentai + ExHentai")),(1,kind,("作者","标签组合"))]:
+            choice=ttk.Combobox(p,textvariable=var,values=options,state="readonly",width=20)
+            choice.grid(row=1,column=col,sticky="ew",padx=(0,6),pady=(4,12))
         hint=ttk.Label(p)
         hint.grid(row=2,column=0,columnspan=2,sticky="w")
         entry=ttk.Entry(p,width=52)
         entry.grid(row=3,column=0,columnspan=2,sticky="ew",pady=6)
         def hints(*_):
-            hint.configure(text={("Pixiv","作者"):"画师数字 ID 或主页链接",("Pixiv","标签组合"):"用空格分隔标签，例如 风景 夜景",("E-Hentai","作者"):"画师标签名，例如 kantoku",("E-Hentai","标签组合"):"站内搜索条件，例如 parody:touhou$ language:chinese$"}[site.get(),kind.get()])
+            choices=("作者","标签组合") if site.get()=="Pixiv" else ("作者","标签组合","全部新作")
+            choice.configure(values=choices)
+            if kind.get() not in choices:
+                kind.set("作者")
+            gallery=site.get()!="Pixiv"
+            hints_by_kind={"作者":"画师标签名，例如 kantoku" if gallery else "创作者数字 ID 或主页链接",
+                           "标签组合":"站内搜索条件，例如 parody:touhou$ language:chinese$" if gallery else "用空格分隔标签，例如 風景 夜景",
+                           "全部新作":"追踪此画廊向你展示的全部新上传"}
+            hint.configure(text=hints_by_kind[kind.get()])
+            entry.configure(state="disabled" if kind.get()=="全部新作" else "normal")
         for var in (site,kind):
             var.trace_add("write",hints)
         hints()
         def save():
-            q=entry.get().strip()
+            q="全部新作" if kind.get()=="全部新作" else entry.get().strip()
             if not q:
                 return messagebox.showinfo("添加订阅","请输入订阅条件。",parent=win)
             if site.get()=="Pixiv" and kind.get()=="作者":
@@ -148,7 +160,11 @@ class Desktop:
                 q=match.group(1)
             try:
                 with self.db:
-                    self.db.execute("INSERT INTO rules(site,kind,query) VALUES(?,?,?)",(site.get(),kind.get(),q))
+                    targets=("E-Hentai","ExHentai") if site.get()=="E-Hentai + ExHentai" else (site.get(),)
+                    added=self.db.executemany("INSERT OR IGNORE INTO rules(site,kind,query) VALUES(?,?,?)",
+                                              [(target,kind.get(),q) for target in targets]).rowcount
+                    if not added:
+                        return messagebox.showinfo("添加订阅","这项订阅已经存在。",parent=win)
             except sqlite3.IntegrityError:
                 return messagebox.showinfo("添加订阅","这项订阅已经存在。",parent=win)
             win.destroy()
@@ -164,15 +180,42 @@ class Desktop:
         for label,var in [("每项订阅的检查间隔（分钟，5–1440）",interval),("HTTP 代理地址（留空使用系统网络）",proxy)]:
             ttk.Label(p,text=label).pack(anchor="w")
             ttk.Entry(p,width=46,textvariable=var).pack(fill="x",pady=(4,12))
+        entries={}
+        deletions={}
+        ttk.Label(p,text="站点登录 Cookie（仅保存在当前 Windows 账户）").pack(anchor="w")
+        for site in FIELDS:
+            row=ttk.Frame(p)
+            row.pack(fill="x",pady=2)
+            stored=bool(setting(self.db,"account:"+site,""))
+            ttk.Label(row,text=site+(" · 已保存" if stored else ""),width=20).pack(side="left")
+            entries[site]=ttk.Entry(row,show="●",width=23)
+            entries[site].pack(side="left")
+            deletions[site]=tk.BooleanVar()
+            ttk.Checkbutton(row,text="清除",variable=deletions[site]).pack(side="left")
+        ttk.Label(p,text="从已登录该站的浏览器复制请求的 Cookie 值。留空保留已保存的登录。").pack(anchor="w",pady=6)
         def save():
             address=proxy.get().strip()
             if not interval.get().isdigit() or not 5<=int(interval.get())<=1440:
                 return messagebox.showinfo("检查间隔","请输入 5 至 1440 之间的整数。",parent=win)
             if address and (urlsplit(address).scheme not in ("http","https") or not urlsplit(address).hostname):
                 return messagebox.showinfo("代理地址","请输入包含 http:// 或 https:// 的地址。",parent=win)
+            try:
+                changes={}
+                for site,entry in entries.items():
+                    value=entry.get().strip()
+                    if deletions[site].get():
+                        changes[site]=""
+                    elif value:
+                        changes[site]=protect(cookie_header(site,value))
+            except (ValueError, TypeError) as error:
+                return messagebox.showinfo("登录信息",str(error),parent=win)
             with self.db:
                 self.db.executemany("INSERT OR REPLACE INTO settings VALUES(?,?)",[("interval",interval.get()),("proxy",address)])
-                self.db.execute("UPDATE rules SET due=last_ok+? WHERE ready=1 AND failures=0",(int(interval.get())*60,))
+                self.db.execute("UPDATE scans SET due=MIN(due,?) WHERE cursor=''",(int(time.time())+int(interval.get())*60,))
+                self.db.execute("UPDATE rules SET due=MIN(due,?) WHERE failures=0",(int(time.time())+int(interval.get())*60,))
+                for site,value in changes.items():
+                    self.db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)",("account:"+site,value))
+                    self.db.execute("UPDATE rules SET due=0 WHERE site=?",(site,))
             win.destroy()
             self.refresh()
         ttk.Button(p,text="保存",command=save).pack(anchor="e")
@@ -250,7 +293,11 @@ class Desktop:
                         self.db.execute("UPDATE rules SET status=?,due=?,failures=failures+1 WHERE id=?",
                                         (f"{note} · {stamp(now+delay)} 再试",now+delay,r["id"]))
                 else:
-                    accept(self.db,r,items,now,interval)
+                    try:
+                        accept(self.db,r,self.scan,items,now,interval)
+                    except ValueError as problem:
+                        with self.db:
+                            self.db.execute("UPDATE rules SET due=?,status=? WHERE id=?",(now+interval,str(problem),r["id"]))
             self.refresh()
         pending=self.db.execute("SELECT site,title FROM history WHERE pending=1 ORDER BY found DESC,rowid DESC").fetchall()
         if pending:
@@ -264,9 +311,12 @@ class Desktop:
             with self.db:
                 self.db.execute("INSERT OR REPLACE INTO sites VALUES(?,?,?)",(r["site"],now+30,""))
             proxy=setting(self.db,"proxy","")
+            self.scan=next_scan(self.db,r)
+            scan=self.scan
+            account=setting(self.db,"account:"+r["site"],"")
             def work():
                 try:
-                    self.results.put((fetch(r["site"],r["kind"],r["query"],proxy),None))
+                    self.results.put((fetch(r["site"],r["kind"],r["query"],proxy,scan["stream"],scan["cursor"],reveal(account)),None))
                 except Exception as error:
                     self.results.put((None,error))
             threading.Thread(target=work,daemon=True).start()
