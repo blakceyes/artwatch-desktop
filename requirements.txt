@@ -1,4 +1,5 @@
 requests>=2.32,<3
 beautifulsoup4>=4.12,<5
 pywin32>=308; sys_platform=="win32"
+playwright>=1.51,<2
 

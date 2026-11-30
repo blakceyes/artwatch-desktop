@@ -18,6 +18,7 @@ import requests
 from sources import SitePause, fetch
 from store import accept, connect, next_scan, setting
 from accounts import FIELDS, cookie_header, protect, reveal
+from web_login import sign_in
 
 
 def stamp(value):
@@ -182,17 +183,29 @@ class Desktop:
             ttk.Entry(p,width=46,textvariable=var).pack(fill="x",pady=(4,12))
         entries={}
         deletions={}
-        ttk.Label(p,text="站点登录 Cookie（仅保存在当前 Windows 账户）").pack(anchor="w")
+        status={}
+        advanced=ttk.Frame(p)
+        ttk.Label(p,text="站点账号").pack(anchor="w")
         for site in FIELDS:
             row=ttk.Frame(p)
             row.pack(fill="x",pady=2)
             stored=bool(setting(self.db,"account:"+site,""))
-            ttk.Label(row,text=site+(" · 已保存" if stored else ""),width=20).pack(side="left")
-            entries[site]=ttk.Entry(row,show="●",width=23)
+            status[site]=tk.StringVar(value=site+(" · 已保存" if stored else " · 未登录"))
+            ttk.Label(row,textvariable=status[site],width=23).pack(side="left")
+            ttk.Button(row,text="网页登录",command=lambda s=site:self.browser_login(win,s,proxy.get().strip(),status[s],deletions[s])).pack(side="left")
+            field=ttk.Frame(advanced)
+            field.pack(fill="x",pady=2)
+            ttk.Label(field,text=site,width=13).pack(side="left")
+            entries[site]=ttk.Entry(field,show="●",width=34)
             entries[site].pack(side="left")
             deletions[site]=tk.BooleanVar()
             ttk.Checkbutton(row,text="清除",variable=deletions[site]).pack(side="left")
-        ttk.Label(p,text="从已登录该站的浏览器复制请求的 Cookie 值。留空保留已保存的登录。").pack(anchor="w",pady=6)
+        def toggle_manual():
+            if advanced.winfo_manager():
+                advanced.pack_forget()
+            else:
+                advanced.pack(fill="x",before=save_button)
+        ttk.Button(p,text="手动输入 Cookie…",command=toggle_manual).pack(anchor="w",pady=6)
         def save():
             address=proxy.get().strip()
             if not interval.get().isdigit() or not 5<=int(interval.get())<=1440:
@@ -218,7 +231,51 @@ class Desktop:
                     self.db.execute("UPDATE rules SET due=0 WHERE site=?",(site,))
             win.destroy()
             self.refresh()
-        ttk.Button(p,text="保存",command=save).pack(anchor="e")
+        save_button=ttk.Button(p,text="保存",command=save)
+        save_button.pack(anchor="e")
+
+    def browser_login(self,parent,site,proxy,status,clear):
+        if proxy and (urlsplit(proxy).scheme not in ("http","https") or not urlsplit(proxy).hostname):
+            return messagebox.showinfo("代理地址","请先填写有效的 HTTP 代理地址。",parent=parent)
+        win=tk.Toplevel(parent)
+        win.title(f"{site} 网页登录")
+        win.transient(parent)
+        win.grab_set()
+        ttk.Label(win,text="请在新打开的 Edge 窗口完成站点登录。验证成功后会自动保存。",padding=18).pack()
+        cancel=threading.Event()
+        results=queue.Queue()
+        def close():
+            cancel.set()
+            win.destroy()
+            if parent.winfo_exists():
+                parent.grab_set()
+        win.protocol("WM_DELETE_WINDOW",close)
+        ttk.Button(win,text="取消",command=close).pack(pady=(0,12))
+        def worker():
+            try:
+                results.put((sign_in(site,proxy,cancel),None))
+            except ValueError as error:
+                results.put((None,str(error)))
+            except Exception:
+                results.put((None,"无法验证登录，请检查网络或代理设置。"))
+        def check():
+            try:
+                encrypted,error=results.get_nowait()
+            except queue.Empty:
+                win.after(250,check)
+                return
+            close()
+            if error:
+                return messagebox.showinfo("网页登录",error,parent=parent)
+            if encrypted:
+                with self.db:
+                    self.db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)",("account:"+site,encrypted))
+                    self.db.execute("UPDATE rules SET due=0 WHERE site=?",(site,))
+                clear.set(False)
+                status.set(site+" · 已验证")
+                self.refresh()
+        threading.Thread(target=worker,daemon=True).start()
+        win.after(250,check)
 
     def check_selected(self):
         sel=self.rules.selection()

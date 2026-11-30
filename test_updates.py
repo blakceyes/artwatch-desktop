@@ -137,6 +137,29 @@ class PixivRating(unittest.TestCase):
         self.assertEqual(get.call_args.kwargs["params"]["mode"],"r18")
 
 
+class WebLogin(unittest.TestCase):
+    @patch("web_login.requests.get")
+    def test_save_only_after_site_confirms_login(self, get):
+        from requests import Response
+        from accounts import reveal
+        from web_login import verify
+        response = Response()
+        response.status_code = 200
+        response._content = b'{"error":true,"body":[]}'
+        get.return_value = response
+        with self.assertRaises(ValueError):
+            verify("Pixiv","PHPSESSID=mock","")
+        response._content = b'{"error":false,"body":{"bookmarkCount":1}}'
+        self.assertEqual(reveal(verify("Pixiv","PHPSESSID=mock","")),"PHPSESSID=mock")
+        response._content = b"<html><title>Login</title></html>"
+        with self.assertRaises(ValueError):
+            verify("ExHentai","ipb_member_id=1; ipb_pass_hash=mock","")
+        response._content = b'<a class="glink">Example</a>'
+        response.cookies.set("igneous","test-only")
+        self.assertIn("igneous=test-only",reveal(verify("ExHentai","ipb_member_id=1; ipb_pass_hash=mock","")))
+        self.assertFalse(get.call_args.kwargs["allow_redirects"])
+
+
 if __name__=="__main__":
     unittest.main()
 
