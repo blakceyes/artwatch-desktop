@@ -1,15 +1,15 @@
 # ArtWatch
 
-**Pixiv、E-Hentai 与 ExHentai 新作品订阅工具，让更新主动找到你。**
+**Pixiv、E-Hentai、ExHentai、AO3 与 LOFTER 新作品订阅工具。**
 
 ArtWatch 支持 Windows 桌面和 Android。订阅画师、作者、标签组合或全部新作后，应用会自动检查更新，通过桌面弹窗、提示音或系统通知提醒你，并保存可回看、可打开原作品的更新历史。
 
 [![GitHub Release](https://img.shields.io/github/v/release/blakceyes/artwatch-desktop)](https://github.com/blakceyes/artwatch-desktop/releases)
-[![Windows x64](https://img.shields.io/badge/Windows-x64-0078D6)](https://github.com/blakceyes/artwatch-desktop/releases/tag/v0.1.0)
-[![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3DDC84)](https://github.com/blakceyes/artwatch-desktop/releases/tag/v0.1.0-android.1)
+[![Windows x64](https://img.shields.io/badge/Windows-x64-0078D6)](https://github.com/blakceyes/artwatch-desktop/releases/latest/download/ArtWatch-Windows-x64.zip)
+[![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3DDC84)](https://github.com/blakceyes/artwatch-desktop/releases/latest/download/ArtWatch-Android-debug.apk)
 [![Python 3.13](https://img.shields.io/badge/Python-3.13-3776AB)](https://www.python.org/)
 
-[下载 Windows 版](https://github.com/blakceyes/artwatch-desktop/releases/tag/v0.1.0) · [下载 Android 预览版](https://github.com/blakceyes/artwatch-desktop/releases/tag/v0.1.0-android.1) · [快速开始](#快速开始) · [常见问题](#常见问题) · [English Overview](#english-overview)
+[下载 Windows 版](https://github.com/blakceyes/artwatch-desktop/releases/latest/download/ArtWatch-Windows-x64.zip) · [下载 Android 预览版](https://github.com/blakceyes/artwatch-desktop/releases/latest/download/ArtWatch-Android-debug.apk) · [快速开始](#快速开始) · [常见问题](#常见问题) · [English Overview](#english-overview)
 
 > **首次检查不会把已有作品当作更新。** ArtWatch 会先记录当前结果，从下一次检查开始，只对首次发现的新作品发送提醒。
 
@@ -18,7 +18,7 @@ ArtWatch 支持 Windows 桌面和 Android。订阅画师、作者、标签组合
 | 你的需求 | ArtWatch 的做法 |
 | --- | --- |
 | 不想反复刷新画师主页或搜索结果 | 按设定间隔自动检查作者与标签订阅 |
-| 同时关注多个站点和多种内容 | 在一个应用中管理 Pixiv、E-Hentai 与 ExHentai 订阅 |
+| 同时关注多个站点和多种内容 | 在一个应用中管理 Pixiv、E-Hentai、ExHentai、AO3 与 LOFTER 订阅 |
 | 新作出现时及时知道 | Windows 弹窗与提示音、Android 系统通知 |
 | 不想被同一作品重复打扰 | 同一作品匹配多条订阅时只提醒一次；相同画廊编号跨表站、里站去重 |
 | 想回看之前发现的更新 | 本地更新历史支持打开原作品、查看作者与页数、复制完整标签 |
@@ -26,7 +26,7 @@ ArtWatch 支持 Windows 桌面和 Android。订阅画师、作者、标签组合
 
 ## 核心功能
 
-- **作者与标签订阅**：输入 Pixiv 画师 ID、画师主页或标签组合；也可添加 E-Hentai / ExHentai 的作者标签、站内搜索条件与「全部新作」。
+- **作者与标签订阅**：支持 Pixiv 画师与标签组合、E-Hentai / ExHentai 作者标签与站内搜索、AO3 作者与标签，以及 LOFTER 博主与标签源。
 - **多种 Pixiv 内容**：作者和标签订阅覆盖插画、漫画与小说，具体范围取决于账号权限、站内显示设置和站点返回结果。
 - **自动与手动检查**：订阅可暂停、恢复或立即检查；Windows 最小化后继续运行，Android 通过 WorkManager 执行后台任务。
 - **更新提醒与去重**：Windows 右下角弹窗并播放提示音，Android 使用系统通知；重复命中的作品只提醒一次。
@@ -43,6 +43,8 @@ ArtWatch 支持 Windows 桌面和 Android。订阅画师、作者、标签组合
 | Pixiv | 画师 ID、画师主页、标签组合 | 插画、漫画、小说 | ✓ | ✓ |
 | E-Hentai | 作者标签、标签组合、站内搜索、全部新作 | 账号及站点设置可访问的画廊 | ✓ | ✓ |
 | ExHentai | 作者标签、标签组合、站内搜索、全部新作 | 取决于账号里站权限与实际访问结果 | ✓ | ✓ |
+| AO3 | 作者、标签名称、标签页、Atom 源 | 新作品，作者和标签列表可使用已验证的网页会话 | ✓ | ✓ |
+| LOFTER | 博主、标签名称、标签页、RSSHub 标签源 | 公开博文及登录后可读的最新标签文章 | ✓ | ✓ |
 
 选择「E-Hentai + ExHentai」可一次添加两边的订阅，相同画廊编号只提醒一次。公开订阅不一定需要登录；需要账号权限的内容必须先完成对应站点登录和验证。
 
@@ -50,7 +52,7 @@ ArtWatch 支持 Windows 桌面和 Android。订阅画师、作者、标签组合
 
 ### Windows 桌面版
 
-1. 打开 [Windows 发布页](https://github.com/blakceyes/artwatch-desktop/releases/tag/v0.1.0)，下载 `ArtWatch-Windows-x64.zip`。
+1. 从 [发布页](https://github.com/blakceyes/artwatch-desktop/releases/latest) 下载 `ArtWatch-Windows-x64.zip`。
 2. **完整解压**压缩包，保留 `ArtWatch.exe` 同目录下的 `tools` 文件夹，然后双击 `ArtWatch.exe`。
 3. 点击「添加订阅」，选择站点与订阅类型，填入画师 ID、主页、作者标签或标签组合。
 4. 点击「测试提醒」，确认系统提示音和右下角弹窗正常。
@@ -60,12 +62,25 @@ Windows 版默认在每轮检查完成后等待 15 分钟，可在「设置」�
 
 ### Android 预览版
 
-1. 打开 [Android 发布页](https://github.com/blakceyes/artwatch-desktop/releases/tag/v0.1.0-android.1)，下载 `ArtWatch-Android-debug.apk`。
+1. 从 [发布页](https://github.com/blakceyes/artwatch-desktop/releases/latest) 下载 `ArtWatch-Android-debug.apk`。
 2. 在 **Android 7.0（API 24）及以上**设备安装。调试包支持 ARM64 与 x86-64。
 3. 添加公开订阅，或先在「设置」中登录并验证账号，再启用自动检查。
 4. 允许系统通知；后台检查间隔可设为 **15–1440 分钟**，系统休眠或省电策略可能延后任务。
 
 Android 预览版支持作者和标签订阅、分页续查、后台检查、暂停、手动检查、系统通知与历史详情。各版本的具体验证状态见对应 Release 说明。
+
+### 添加 AO3 或 LOFTER 订阅
+
+使用包含 AO3 和 LOFTER 的构建，在「添加订阅」中选择对应平台。
+
+- **AO3 作者**：输入用户名，或粘贴作者主页、作品列表、笔名页面链接。
+- **AO3 标签**：输入一个标签的完整名称，例如 `Alternate Universe`，或粘贴标签页、作品列表、官方 Atom 链接。[AO3 订阅与 RSS 源 FAQ](https://archiveofourown.org/faq/subscriptions-and-feeds?language_id=zh-CN)
+- **LOFTER 博主**：输入博主子域名前缀，例如 `i`，或粘贴 `https://i.lofter.com/` 这类主页链接。
+- **LOFTER 标签**：输入标签名或粘贴 LOFTER 标签页链接。首次使用时在「设置 → 登录 LOFTER」完成官网登录，再点「验证并保存」。也可粘贴已配置的 RSSHub HTTPS 标签源 `https://你的RSSHub域名/lofter/tag/标签名/new`。[RSSHub LOFTER 标签路由](https://github.com/DIYgod/RSSHub/blob/master/lib/routes/lofter/tag.ts)
+
+AO3 以作品编号识别新作。连载作品新增章节时沿用原作品编号，因此不会触发新作提醒。
+
+如果 AO3 要求人机验证，在「设置 → 连接 AO3」打开官网，按页面提示完成验证，再点击验证并保存。需要读取仅对登录用户可见的作品时，也可在这个窗口登录。验证成功后，后台使用本机浏览器会话读取订阅；会话再次被要求验证时，AO3 会暂停检查并提示重新连接。
 
 ## 账号登录
 
@@ -171,7 +186,7 @@ Windows 最小化后仍会继续检查；关闭程序或电脑休眠期间暂停
 
 ## English Overview
 
-**ArtWatch is a new-artwork and gallery update notifier for Pixiv, E-Hentai, and ExHentai on Windows and Android.** Follow artists, authors, tag combinations, site searches, or all new galleries. ArtWatch checks for updates automatically, sends desktop or system notifications, deduplicates repeated matches, and keeps a local update history with direct links to the original works.
+**ArtWatch tracks new works on Pixiv, E-Hentai, ExHentai, AO3, and LOFTER on Windows and Android.** Follow artists, authors, tag combinations, site searches, or all new galleries. ArtWatch checks for updates automatically, sends desktop or system notifications, deduplicates repeated matches, and keeps a local update history with direct links to the original works.
 
 Key features include Pixiv illustrations, manga and novels; E-Hentai / ExHentai gallery tracking; scheduled and manual checks; paginated search resume; account login; local history; HTTP proxy support on Windows; and WorkManager background checks on Android 7.0+.
 
@@ -185,5 +200,7 @@ The first successful scan establishes a baseline and does not notify for existin
 
 - [PixEz](https://github.com/Notsfsssf/pixez-flutter) 的 Pixiv PKCE 授权流程。
 - [EhViewer](https://github.com/EhViewer-NekoInverter/EhViewer) 的画廊 WebView 登录流程。
+
+LOFTER 博主订阅参考了 [RSSHub 的 LOFTER 用户路由](https://github.com/DIYgod/RSSHub/blob/master/lib/routes/lofter/user.ts)。
 
 如果 ArtWatch 对你有帮助，欢迎 Star、提交 Issue 或分享使用反馈。

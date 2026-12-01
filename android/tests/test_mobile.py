@@ -57,6 +57,34 @@ class AndroidCheck(TestCase):
         mobile.step(self.path, "", "", "")
         fetch.assert_called_once()
 
+    @patch("mobile.time.time", return_value=1000)
+    @patch("mobile.fetch", return_value=Page([]))
+    def test_public_subscriptions_run_without_gallery_or_pixiv_cookies(self, fetch, clock):
+        mobile.add(self.path, "AO3", "作者", "Alice")
+        mobile.add(self.path, "LOFTER", "作者", "https://writer.lofter.com/")
+        mobile.step(self.path, "pixiv", "gallery", "restricted")
+        mobile.step(self.path, "pixiv", "gallery", "restricted")
+        self.assertEqual([call.args for call in fetch.call_args_list], [
+            ("AO3", "作者", "/users/Alice/works", "", "main", "", ""),
+            ("LOFTER", "作者", "writer", "", "main", "", ""),
+        ])
+        self.assertTrue(all(rule["ready"] for rule in json.loads(mobile.state(self.path))["rules"]))
+
+    @patch("sources.requests.post")
+    def test_ao3_verifies_and_checks_using_the_same_browser_transport(self, post):
+        mobile.add(self.path, "AO3", "作者", "Alice")
+        browser = Mock()
+        browser.get.return_value = json.dumps({"status": 403, "challenge": True})
+        with self.assertRaisesRegex(ValueError, "连接 AO3"):
+            mobile.verify_source(self.path, "AO3", "", browser)
+        browser.get.return_value = json.dumps({"status": 200, "body": '<ol class="work index group"></ol>'})
+        self.assertEqual(mobile.verify_source(self.path, "AO3", "", browser), "verified")
+        mobile.source_session_changed(self.path, "AO3")
+        mobile.step(self.path, "", "", "", ao3_browser=browser)
+        self.assertTrue(json.loads(mobile.state(self.path))["rules"][0]["ready"])
+        self.assertEqual(browser.get.call_count, 3)
+        post.assert_not_called()
+
 
 class AndroidLogin(TestCase):
     def test_pixiv_requires_both_account_and_works_from_background_webview(self):

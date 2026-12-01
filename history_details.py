@@ -7,7 +7,7 @@ from tkinter.scrolledtext import ScrolledText
 
 from accounts import reveal
 import pixiv_oauth
-from sources import detail_request, work_details
+from sources import LIST_DETAIL_SITES, detail_request, work_details
 from store import setting
 
 
@@ -70,7 +70,7 @@ class HistoryDetails:
             if not self.busy:
                 self.last=None
         data=json.loads(row['detail'] or '{}')
-        missing=any(data.get(k) is None for k in ('author','pages','tags'))
+        missing=row['site'] not in LIST_DETAIL_SITES and any(data.get(k) is None for k in ('author','pages','tags'))
         if missing and not self.busy and self.last!=key:
             self.busy=True
             self.last=key
@@ -86,7 +86,10 @@ class HistoryDetails:
             threading.Thread(target=worker,daemon=True).start()
         pages=data.get('pages')
         note=self.error or ('正在读取…' if missing and self.busy else '')
-        self.caption.configure(text=f"作者  {data.get('author') or '—'}      页数  {pages or '未提供'}      {note}")
+        caption=f"作者  {data.get('author') or '—'}"
+        if row['site'] not in LIST_DETAIL_SITES:
+            caption+=f"      页数  {pages or '未提供'}"
+        self.caption.configure(text=f"{caption}      {note}")
         if self.error:
             self.retry.pack(side='right')
         else:

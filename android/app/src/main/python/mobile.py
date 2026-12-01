@@ -1,19 +1,15 @@
 """Bridge between the native app and ArtWatch's shared subscription store."""
 
 import json
-import re
 import time
 from contextlib import closing
 
 import requests
 
 from mobile_accounts import app_page, pixiv_browser_get
-from sources import SitePause, detail_request, fetch
-from store import accept, connect, next_scan, scan_streams, schedule_round, setting
-
-
-SITES = ("Pixiv", "E-Hentai", "ExHentai")
-KINDS = ("作者", "标签组合", "全部新作")
+from sources import LIST_DETAIL_SITES, SitePause, connection_url, detail_request, fetch, lofter_session_cookie, subscription_query
+from store import accept, connect, connection_query, next_scan, resume_connection, scan_streams, schedule_round, setting
+from urllib.parse import urlencode
 
 
 def open_db(path):
@@ -36,21 +32,8 @@ def state(path):
 
 
 def add(path, site, kind, query):
+    query = subscription_query(site, kind, query)
     targets = ("E-Hentai", "ExHentai") if site == "E-Hentai + ExHentai" else (site,)
-    if any(target not in SITES for target in targets) or kind not in KINDS:
-        raise ValueError("请选择订阅来源和类型")
-    query = query.strip()
-    if site == "Pixiv" and kind == "作者":
-        match = re.fullmatch(r"(?:(?:https?://)?(?:www\.)?pixiv\.net/(?:[a-z]{2}/)?users/)?([0-9]+)/?(?:[?#].*)?", query)
-        if not match:
-            raise ValueError("请输入 Pixiv 数字 ID 或画师主页")
-        query = match[1]
-    if kind == "全部新作":
-        if site == "Pixiv":
-            raise ValueError("请选择 Pixiv 作者或标签组合")
-        query = kind
-    if not query:
-        raise ValueError("请输入订阅条件")
     with closing(open_db(path)) as db, db:
         result = db.executemany("INSERT OR IGNORE INTO rules(site,kind,query) VALUES(?,?,?)",
                                 [(target, kind, query) for target in targets])
@@ -98,6 +81,47 @@ def session_changed(path, site, reset_scans=False):
         db.execute("UPDATE rules SET due=0,failures=0,status='等待检查' WHERE site=? AND paused=0", (site,))
 
 
+def browser_target(path, site):
+    with closing(open_db(path)) as db:
+        return connection_url(site, connection_query(db, site))
+
+
+def ao3_browser_get(browser):
+    def read(url, params):
+        result = json.loads(str(browser.get(url + ("?" + urlencode(params) if params else ""))))
+        if result.get("failure"):
+            raise ValueError("无法在 AO3 浏览器会话中读取订阅，请检查网络后重试")
+        response = requests.Response()
+        response.status_code = result["status"]
+        response.url = result.get("url") or url
+        response.headers["cf-mitigated"] = "challenge" if result.get("challenge") else ""
+        response.headers["Retry-After"] = result.get("retryAfter") or ""
+        response._content = (result.get("body") or "").encode("utf-8")
+        return response
+    return read
+
+
+def verify_source(path, site, cookie, browser=None):
+    with closing(open_db(path)) as db:
+        query = connection_query(db, site)
+    try:
+        if site == "AO3" and browser is not None:
+            fetch(site, "标签", query, "", "main", "", "", ao3_get=ao3_browser_get(browser))
+            return "verified"
+        if site == "LOFTER":
+            header = lofter_session_cookie(cookie)
+            fetch(site, "标签", query, "", "main", "", header)
+            return header
+    except SitePause as error:
+        raise ValueError(str(error)) from None
+    raise ValueError("无法验证网页会话")
+
+
+def source_session_changed(path, site):
+    with closing(open_db(path)) as db:
+        resume_connection(db, site)
+
+
 def record_failure(db, rule, error, now, interval):
     delay = min(86400, max(900, interval) * 2 ** min(6, rule["failures"]))
     if isinstance(error, SitePause):
@@ -120,10 +144,11 @@ def record_failure(db, rule, error, now, interval):
                    (now + delay, message, rule["id"]))
 
 
-def step(path, pixiv_cookie, public_cookie, restricted_cookie, pixiv_token="", oauth_error="", browser=None):
+def step(path, pixiv_cookie, public_cookie, restricted_cookie, pixiv_token="", oauth_error="", browser=None,
+         lofter_cookie="", ao3_browser=None):
     """Run one request, or return the next time at which queued work can run."""
     use_app_api = bool(pixiv_token or oauth_error)
-    cookies = dict(zip(SITES, (pixiv_cookie, public_cookie, restricted_cookie)))
+    cookies = {"Pixiv": pixiv_cookie, "E-Hentai": public_cookie, "ExHentai": restricted_cookie, "LOFTER": lofter_cookie}
     with closing(open_db(path)) as db:
         now = int(time.time())
         interval = int(setting(db, "interval", "15")) * 60
@@ -162,8 +187,11 @@ def step(path, pixiv_cookie, public_cookie, restricted_cookie, pixiv_token="", o
             elif site == "Pixiv" and browser is not None:
                 page = fetch(site, rule["kind"], rule["query"], "", stream, scan["cursor"], "",
                              pixiv_get=pixiv_browser_get(browser))
+            elif site == "AO3" and ao3_browser is not None:
+                page = fetch(site, rule["kind"], rule["query"], "", stream, scan["cursor"], "",
+                             ao3_get=ao3_browser_get(ao3_browser))
             else:
-                page = fetch(site, rule["kind"], rule["query"], "", stream, scan["cursor"], cookies[site])
+                page = fetch(site, rule["kind"], rule["query"], "", stream, scan["cursor"], cookies.get(site, ""))
             finished = int(time.time())
             accept(db, rule, scan, page, finished, interval, manual=is_manual)
             if is_manual:
@@ -194,7 +222,7 @@ def detail(path, site, work, cookie, pixiv_token="", browser=None):
         if row is None:
             return "{}"
         known = json.loads(row["detail"] or "{}")
-        if any(known.get(key) is None for key in ("author", "pages", "tags")):
+        if site not in LIST_DETAIL_SITES and any(known.get(key) is None for key in ("author", "pages", "tags")):
             try:
                 if pixiv_token and site == "Pixiv":
                     from mobile_accounts import app_detail

@@ -161,3 +161,24 @@ def setting(db, key, default):
     result = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
     return result[0] if result else default
 
+
+def connection_query(db, site):
+    if site == "AO3":
+        row = db.execute("SELECT query FROM rules WHERE site=? AND paused=0 ORDER BY failures DESC,id LIMIT 1", (site,)).fetchone()
+        return row[0] if row else "/works"
+    if site == "LOFTER":
+        row = db.execute("""SELECT query FROM rules WHERE site=? AND kind='标签' AND query NOT LIKE 'https://%'
+                            AND paused=0 ORDER BY failures DESC,id LIMIT 1""", (site,)).fetchone()
+        return row[0] if row else "摄影"
+    raise ValueError("请选择 AO3 或 LOFTER")
+
+
+def resume_connection(db, site):
+    with db:
+        if site == "AO3":
+            db.execute("DELETE FROM sites WHERE site=? AND note LIKE 'AO3 要求浏览器验证%'", (site,))
+            db.execute("UPDATE rules SET due=0,failures=0,status='等待检查' WHERE site=? AND paused=0", (site,))
+        elif site == "LOFTER":
+            db.execute("""UPDATE rules SET due=0,failures=0,status='等待检查'
+                          WHERE site=? AND kind='标签' AND query NOT LIKE 'https://%' AND paused=0""", (site,))
+

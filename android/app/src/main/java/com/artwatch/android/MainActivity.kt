@@ -50,6 +50,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -113,7 +114,9 @@ class MainActivity : ComponentActivity() {
 
     private fun open(url: String) {
         val uri = Uri.parse(url)
-        if (uri.scheme != "https" || uri.host !in setOf("www.pixiv.net", "e-hentai.org", "exhentai.org")) return
+        val host = uri.host.orEmpty()
+        val lofterPost = host.endsWith(".lofter.com") && uri.path.orEmpty().startsWith("/post/")
+        if (uri.scheme != "https" || (!lofterPost && host !in setOf("www.pixiv.net", "e-hentai.org", "exhentai.org", "archiveofourown.org"))) return
         try {
             startActivity(Intent(Intent.ACTION_VIEW, uri))
         } catch (_: ActivityNotFoundException) {
@@ -162,7 +165,7 @@ class MainActivity : ComponentActivity() {
                 val uid = withContext(Dispatchers.IO) {
                     if (work.site == WatchRuntime.PIXIV) WatchRuntime.browserUid(applicationContext) else ""
                 }
-                val browser = if (uid.isEmpty()) null else PixivWebSession(applicationContext, uid)
+                val browser = if (uid.isEmpty()) null else SiteWebSession(applicationContext, uid)
                 val result = try {
                     withContext(Dispatchers.IO) { WatchRuntime.detail(applicationContext, work, browser, uid) }
                 } finally {
@@ -314,6 +317,13 @@ class MainActivity : ComponentActivity() {
                 TextButton(onClick = { startLogin(WatchRuntime.PUBLIC) }) { Text("登录画廊账号") }
                 TextButton(onClick = { runAction(check = true) { WatchRuntime.clear(applicationContext, WatchRuntime.PUBLIC) } }) { Text("清除连接") }
             }
+            for ((site, action) in listOf(WatchRuntime.AO3 to "连接 AO3", WatchRuntime.LOFTER to "登录 LOFTER")) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("$site · ${labels[site] ?: "正在读取"}")
+                    TextButton(onClick = { startLogin(site) }) { Text(action) }
+                    TextButton(onClick = { runAction(check = true) { WatchRuntime.clear(applicationContext, site) } }) { Text("清除") }
+                }
+            }
         }
     }
 
@@ -326,7 +336,7 @@ class MainActivity : ComponentActivity() {
         var tags by remember(site, kind) { mutableStateOf(emptyList<String>()) }
         var suggestions by remember { mutableStateOf(emptyList<String>()) }
         var saving by remember { mutableStateOf(false) }
-        val sites = listOf("Pixiv", "E-Hentai", "ExHentai", "E-Hentai + ExHentai")
+        val sites = listOf("Pixiv", "E-Hentai", "ExHentai", "E-Hentai + ExHentai", "AO3", "LOFTER")
         LaunchedEffect(site, kind, query) {
             suggestions = emptyList()
             val word = query.trim()
@@ -350,20 +360,26 @@ class MainActivity : ComponentActivity() {
                             pair.forEach { value ->
                                 FilterChip(selected = site == value, onClick = {
                                     site = value
-                                    if (site == "Pixiv" && kind == "全部新作") kind = "作者"
-                                }, label = { Text(if (value == sites.last()) "两处画廊" else value) })
+                                    if (kind !in subscriptionKinds(value)) kind = "作者"
+                                }, label = { Text(if (value == "E-Hentai + ExHentai") "两处画廊" else value) })
                             }
                         }
                     }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        val kinds = if (site == "Pixiv") listOf("作者", "标签组合") else listOf("作者", "标签组合", "全部新作")
-                        kinds.forEach { value ->
+                        subscriptionKinds(site).forEach { value ->
                             FilterChip(selected = kind == value, onClick = { kind = value }, label = { Text(value) })
                         }
                     }
                     if (kind != "全部新作") {
-                        val hint = if (kind == "标签组合") "站内标签或查询"
-                                   else if (site == "Pixiv") "画师 ID 或主页" else "画师标签"
+                        val hint = when {
+                            site == "AO3" && kind == "标签" -> "标签名、标签页或 Atom 链接"
+                            site == "LOFTER" && kind == "标签" -> "标签名、标签页或 RSSHub 链接"
+                            site == "AO3" -> "用户名或作者主页"
+                            site == "LOFTER" -> "域名前缀或博主主页"
+                            kind == "标签组合" -> "站内标签或查询"
+                            site == "Pixiv" -> "画师 ID 或主页"
+                            else -> "画师标签"
+                        }
                         OutlinedTextField(value = query, onValueChange = { query = it }, label = { Text(hint) }, singleLine = true)
                     }
                     if (kind == "标签组合") {
@@ -435,6 +451,12 @@ class MainActivity : ComponentActivity() {
             dismissButton = { TextButton(onClick = { selectedWork = null }) { Text("关闭") } },
             confirmButton = { TextButton(onClick = { open(work.url) }) { Text("打开作品") } })
     }
+}
+
+private fun subscriptionKinds(site: String) = when (site) {
+    "Pixiv" -> listOf("作者", "标签组合")
+    "AO3", "LOFTER" -> listOf("作者", "标签")
+    else -> listOf("作者", "标签组合", "全部新作")
 }
 
 private fun formatDate(seconds: Long) =

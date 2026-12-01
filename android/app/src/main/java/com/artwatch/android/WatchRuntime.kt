@@ -50,7 +50,8 @@ internal fun watchError(error: Exception): String {
     val message = error.message.orEmpty()
     if (error is PyException) {
         val detail = message.substringAfter("ValueError: ", "")
-        if (detail.firstOrNull()?.let { it in '\u4e00'..'\u9fff' } == true || detail.startsWith("Pixiv ")) {
+        if (detail.firstOrNull()?.let { it in '\u4e00'..'\u9fff' } == true ||
+            listOf("Pixiv ", "AO3 ", "LOFTER ").any(detail::startsWith)) {
             return detail.lineSequence().first()
         }
     }
@@ -109,6 +110,8 @@ internal object WatchRuntime {
     const val PUBLIC = "E-Hentai"
     const val RESTRICTED = "ExHentai"
     const val OAUTH = "PixivOAuth"
+    const val AO3 = "AO3"
+    const val LOFTER = "LOFTER"
     private const val PIXIV_UID = "PixivWebUid"
     private const val PIXIV_WEB_ONLY = "PixivWebOnly"
     private const val PIXIV_BROWSER_UID = "PixivBrowserUid"
@@ -191,7 +194,20 @@ internal object WatchRuntime {
             PUBLIC to if (vault.get(PUBLIC).isNotEmpty()) "已连接" else "未连接",
             RESTRICTED to if (vault.get(RESTRICTED).isNotEmpty()) "已连接"
                           else vault.get(RESTRICTED_STATUS).ifBlank { "未验证" },
+            AO3 to if (vault.get(AO3).isNotEmpty()) "已验证" else "未连接",
+            LOFTER to if (vault.get(LOFTER).isNotEmpty()) "已验证" else "未连接",
         )
+    }
+
+    @Synchronized fun browserTarget(context: Context, site: String): String =
+        mobileResult(context, "browser_target", site).toString()
+
+    @Synchronized fun verifySource(context: Context, site: String, header: String, browser: SiteWebSession? = null): String {
+        syncSystemProxy(context)
+        val verified = mobileResult(context, "verify_source", site, header, browser).toString()
+        CredentialVault(context).save(site to verified)
+        mobile(context, "source_session_changed", site)
+        return "已验证"
     }
 
     @Synchronized fun saveWebPixiv(context: Context, uid: String, accountResult: String, worksResult: String) {
@@ -239,6 +255,9 @@ internal object WatchRuntime {
         if (site == PIXIV) {
             vault.save(PIXIV to "", PIXIV_UID to "", PIXIV_WEB_ONLY to "", PIXIV_BROWSER_UID to "", OAUTH to "")
             mobile(context, "session_changed", PIXIV, true)
+        } else if (site == AO3 || site == LOFTER) {
+            vault.save(site to "")
+            mobile(context, "source_session_changed", site)
         } else {
             vault.save(PUBLIC to "", RESTRICTED to "", RESTRICTED_STATUS to "")
             mobile(context, "session_changed", PUBLIC, true)
@@ -273,7 +292,7 @@ internal object WatchRuntime {
         return refreshed.getString("access_token")
     }
 
-    @Synchronized fun step(context: Context, browser: PixivWebSession?, browserUid: String): Long {
+    @Synchronized fun step(context: Context, browser: SiteWebSession?, browserUid: String, ao3Browser: SiteWebSession): Long {
         syncSystemProxy(context)
         val vault = CredentialVault(context)
         var authError = ""
@@ -285,10 +304,10 @@ internal object WatchRuntime {
         }
         if (browserUid != vault.get(PIXIV_BROWSER_UID)) return -1
         return mobileResult(context, "step", vault.get(PIXIV), vault.get(PUBLIC), vault.get(RESTRICTED), token,
-            authError, browser).toLong()
+            authError, browser, vault.get(LOFTER), ao3Browser.takeIf { vault.get(AO3).isNotEmpty() }).toLong()
     }
 
-    @Synchronized fun detail(context: Context, work: Work, browser: PixivWebSession?, browserUid: String): JSONObject {
+    @Synchronized fun detail(context: Context, work: Work, browser: SiteWebSession?, browserUid: String): JSONObject {
         syncSystemProxy(context)
         val vault = CredentialVault(context)
         val token = if (work.site == PIXIV) accessToken(context, vault) else ""
@@ -371,7 +390,8 @@ class WatchWorker(context: Context, parameters: WorkerParameters) : CoroutineWor
             val stop = android.os.SystemClock.elapsedRealtime() + 100_000
             var next = -1L
             var uid = ""
-            var browser: PixivWebSession? = null
+            var browser: SiteWebSession? = null
+            val ao3Browser = SiteWebSession(applicationContext)
             // Both workers share the same database and per-site cooldown.
             workerLock.lock()
             try {
@@ -380,9 +400,9 @@ class WatchWorker(context: Context, parameters: WorkerParameters) : CoroutineWor
                     if (currentUid != uid) {
                         browser?.close()
                         uid = currentUid
-                        browser = if (uid.isEmpty()) null else PixivWebSession(applicationContext, uid)
+                        browser = if (uid.isEmpty()) null else SiteWebSession(applicationContext, uid)
                     }
-                    next = WatchRuntime.step(applicationContext, browser, uid)
+                    next = WatchRuntime.step(applicationContext, browser, uid, ao3Browser)
                     WatchJobs.deliver(applicationContext)
                     val wait = (next - System.currentTimeMillis() / 1000).coerceAtLeast(1)
                     if (next > 0 && wait > 45) break
@@ -391,6 +411,7 @@ class WatchWorker(context: Context, parameters: WorkerParameters) : CoroutineWor
             } finally {
                 try {
                     browser?.close()
+                    ao3Browser.close()
                 } finally {
                     workerLock.unlock()
                 }

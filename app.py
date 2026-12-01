@@ -17,8 +17,8 @@ from urllib.parse import urlsplit
 
 import requests
 
-from sources import SitePause, fetch
-from store import accept, connect, next_scan, scan_streams, schedule_round, setting
+from sources import SUBSCRIPTION_KINDS, SitePause, connection_url, fetch, subscription_query
+from store import accept, connect, connection_query, next_scan, resume_connection, scan_streams, schedule_round, setting
 from accounts import FIELDS, cookie_header, protect, reveal
 import gallery_session
 import pixiv_oauth
@@ -53,6 +53,7 @@ class Desktop:
         self.schedule_state = None
         self.active = None
         self.discard_active = False
+        self.connecting_site = None
         self.scan = None
         self.banner = None
         root.title("ArtWatch · 作品订阅")
@@ -160,7 +161,7 @@ class Desktop:
         kind=tk.StringVar(value="作者")
         ttk.Label(p,text="平台").grid(row=0,column=0,sticky="w")
         ttk.Label(p,text="追踪方式").grid(row=0,column=1,sticky="w")
-        for col,var,options in [(0,site,(*FIELDS,"E-Hentai + ExHentai")),(1,kind,("作者","标签组合"))]:
+        for col,var,options in [(0,site,tuple(SUBSCRIPTION_KINDS)),(1,kind,SUBSCRIPTION_KINDS["Pixiv"])]:
             choice=ttk.Combobox(p,textvariable=var,values=options,state="readonly",width=20)
             choice.grid(row=1,column=col,sticky="ew",padx=(0,6),pady=(4,12))
         hint=ttk.Label(p)
@@ -169,12 +170,14 @@ class Desktop:
         entry.grid(row=3,column=0,columnspan=2,sticky="ew",pady=6)
         tags=TagEditor(p,setting(self.db,"proxy",""))
         def hints(*_):
-            choices=("作者","标签组合") if site.get()=="Pixiv" else ("作者","标签组合","全部新作")
+            choices=SUBSCRIPTION_KINDS[site.get()]
             choice.configure(values=choices)
             if kind.get() not in choices:
                 kind.set("作者")
-            gallery=site.get()!="Pixiv"
-            hints_by_kind={"作者":"画师标签名，例如 kantoku" if gallery else "创作者数字 ID 或主页链接",
+            author_hint={"Pixiv":"创作者数字 ID 或主页链接", "AO3":"用户名、作者主页或作品列表链接",
+                         "LOFTER":"博主域名前缀或个人主页链接"}.get(site.get(),"画师标签名，例如 kantoku")
+            hints_by_kind={"作者":author_hint,
+                           "标签":"标签名称、标签页或 Atom 链接" if site.get()=="AO3" else "标签名、标签页或 RSSHub 链接",
                            "标签组合":"输入标签，点击联想词或按回车添加",
                            "全部新作":"追踪此画廊向你展示的全部新上传"}
             hint.configure(text=hints_by_kind[kind.get()])
@@ -192,24 +195,20 @@ class Desktop:
             var.trace_add("write",hints)
         hints()
         def save():
-            q="全部新作" if kind.get()=="全部新作" else entry.get().strip()
+            q=entry.get()
             if kind.get()=="标签组合":
                 tags.commit()
                 q=" ".join(tags.values)
-            if not q:
-                return messagebox.showinfo("添加订阅","请输入订阅条件。",parent=win)
-            if site.get()=="Pixiv" and kind.get()=="作者":
-                match=re.fullmatch(r"(?:(?:https?://)?(?:www\.)?pixiv\.net/(?:[a-z]{2}/)?users/)?([0-9]+)/?(?:[?#].*)?",q)
-                if not match:
-                    return messagebox.showinfo("画师 ID","请输入数字 ID 或 Pixiv 画师主页链接。",parent=win)
-                q=match.group(1)
             try:
+                q=subscription_query(site.get(),kind.get(),q)
                 with self.db:
                     targets=("E-Hentai","ExHentai") if site.get()=="E-Hentai + ExHentai" else (site.get(),)
                     added=self.db.executemany("INSERT OR IGNORE INTO rules(site,kind,query) VALUES(?,?,?)",
                                               [(target,kind.get(),q) for target in targets]).rowcount
                     if not added:
                         return messagebox.showinfo("添加订阅","这项订阅已经存在。",parent=win)
+            except ValueError as error:
+                return messagebox.showinfo("添加订阅",str(error),parent=win)
             except sqlite3.IntegrityError:
                 return messagebox.showinfo("添加订阅","这项订阅已经存在。",parent=win)
             win.destroy()
@@ -255,6 +254,15 @@ class Desktop:
             else:
                 deletions[site]=tk.BooleanVar()
                 ttk.Checkbutton(row,text="清除画廊账号" if site=="E-Hentai" else "清除",variable=deletions[site]).pack(side="left")
+        for site,text in (("AO3","连接 AO3"),("LOFTER","登录 LOFTER")):
+            row=ttk.Frame(p)
+            row.pack(fill="x",pady=2)
+            stored=setting(self.db,"account:"+site,"")
+            status[site]=tk.StringVar(value=f"{site} · {'已验证' if stored else '未连接'}")
+            ttk.Label(row,textvariable=status[site],width=23).pack(side="left")
+            ttk.Button(row,text=text,command=lambda s=site:self.source_login(win,s,proxy.get().strip(),status[s])).pack(side="left")
+            deletions[site]=tk.BooleanVar()
+            ttk.Checkbutton(row,text="清除",variable=deletions[site]).pack(side="left")
         ttk.Label(p,text="Pixiv 授权完成后可关闭浏览器，作品订阅由 ArtWatch 继续检查。").pack(anchor="w",pady=(6,0))
         def toggle_manual():
             if advanced.winfo_manager():
@@ -278,6 +286,9 @@ class Desktop:
                         changes[site]=""
                     elif value:
                         changes[site]=protect(cookie_header(site,value))
+                for site in ("AO3","LOFTER"):
+                    if deletions[site].get():
+                        changes[site]=""
             except (ValueError, TypeError) as error:
                 return messagebox.showinfo("登录信息",str(error),parent=win)
             previous_interval=setting(self.db,"interval","15")
@@ -287,7 +298,7 @@ class Desktop:
                 if int(previous_interval)!=minutes and int(setting(self.db,"auto_next","0"))>0:
                     self.db.execute("UPDATE settings SET value=? WHERE key='auto_next'",(str(int(time.time())+minutes*60),))
                 for site,value in changes.items():
-                    if site in gallery_session.CHECK:
+                    if site in (*gallery_session.CHECK,"AO3","LOFTER"):
                         old_profiles.append(setting(self.db,"account:"+site,""))
                         self.db.execute("DELETE FROM settings WHERE key=?",("access:"+site,))
                     if site=="Pixiv" and setting(self.db,pixiv_oauth.SESSION_KEY,""):
@@ -308,7 +319,7 @@ class Desktop:
         except ValueError:
             return
         if reference.startswith(gallery_session.PREFIX):
-            for site in gallery_session.CHECK:
+            for site in (*gallery_session.CHECK,"AO3","LOFTER"):
                 current=setting(self.db,"account:"+site,"")
                 if current and reveal(current)==reference:
                     return
@@ -322,6 +333,75 @@ class Desktop:
         self.db.execute("UPDATE rules SET ready=0,due=0,failures=0,status='等待新账号首次检查' WHERE site='Pixiv'")
         if self.db.execute("SELECT 1 FROM rules WHERE id=? AND site='Pixiv'",(self.active,)).fetchone():
             self.discard_active=True
+
+    def source_login(self,parent,site,proxy,status):
+        if proxy and (urlsplit(proxy).scheme not in ("http","https") or not urlsplit(proxy).hostname):
+            return messagebox.showinfo("代理地址","请先填写有效的 HTTP 代理地址。",parent=parent)
+        saved=setting(self.db,"account:"+site,"")
+        query=connection_query(self.db,site)
+        win,panel=self.dialog(f"连接 {site}")
+        instruction=("请在浏览器完成 AO3 要求的验证。需要查看仅登录可见的内容时，请在官网登录。"
+                     if site=="AO3" else "请在浏览器登录 LOFTER，确认标签页能打开。")
+        prompt=tk.StringVar(win,value=instruction)
+        ttk.Label(panel,textvariable=prompt,wraplength=340).pack(pady=(0,10))
+        cancel,finish=threading.Event(),threading.Event()
+        results=queue.Queue()
+        self.connecting_site=site
+
+        def close():
+            cancel.set()
+            self.connecting_site=None
+            win.destroy()
+            if parent.winfo_exists():
+                parent.grab_set()
+
+        def verify_now():
+            button.configure(state="disabled")
+            prompt.set("正在读取实际订阅，请稍候…")
+            finish.set()
+
+        def worker():
+            def verify(reference):
+                fetch(site,"标签",query,proxy,"main","",reference)
+            try:
+                account=gallery_session.login(site,proxy,cancel,finish,lambda _:None,
+                                              url=connection_url(site,query),verify=verify,saved=reveal(saved))
+                results.put((account,""))
+            except Exception as error:
+                results.put((None,display_error(error) if isinstance(error,(ValueError,SitePause,requests.RequestException))
+                             else "无法验证后台访问，请检查浏览器和网络后重试。"))
+
+        def check():
+            try:
+                account,error=results.get_nowait()
+            except queue.Empty:
+                win.after(250,check)
+                return
+            close()
+            if error:
+                return messagebox.showinfo("验证未完成",error,parent=parent)
+            if account:
+                with self.db:
+                    self.db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)",("account:"+site,account))
+                    self.db.execute("INSERT OR REPLACE INTO settings VALUES('proxy',?)",(proxy,))
+                    resume_connection(self.db,site)
+                gallery_session.mark_saved(site,reveal(account))
+                status.set(site+" · 已验证")
+                self.refresh()
+
+        win.protocol("WM_DELETE_WINDOW",close)
+        button=ttk.Button(panel,text="已完成，验证并保存",command=verify_now)
+        button.pack(side="left")
+        ttk.Button(panel,text="取消",command=close).pack(side="right")
+        def launch():
+            if cancel.is_set():
+                return
+            if self.db.execute("SELECT 1 FROM rules WHERE id=? AND site=?", (self.active,site)).fetchone():
+                win.after(250,launch)
+                return
+            threading.Thread(target=worker,daemon=True).start()
+        launch()
+        win.after(250,check)
 
     def browser_login(self,parent,site,proxy,status,clear,oauth=False,retry=False):
         if proxy and (urlsplit(proxy).scheme not in ("http","https") or not urlsplit(proxy).hostname):
@@ -601,8 +681,8 @@ class Desktop:
             self.schedule_state=state
             self.update_schedule_footer()
         available=self.db.execute("""SELECT r.*, EXISTS(SELECT 1 FROM auto_work WHERE rule=r.id) AS queued
-            FROM rules r LEFT JOIN sites s ON s.site=r.site WHERE r.paused=0 AND COALESCE(s.due,0)<=?
-            ORDER BY r.due,r.id""",(now,))
+            FROM rules r LEFT JOIN sites s ON s.site=r.site WHERE r.paused=0 AND COALESCE(s.due,0)<=? AND r.site<>?
+            ORDER BY r.due,r.id""",(now,self.connecting_site or ""))
         eligible={row["id"]:row for row in available if row["queued"] or row["id"] in self.manual}
         r=next((eligible[i] for i in self.manual if i in eligible),None)
         if r is None:

@@ -15,7 +15,7 @@ from bs4 import BeautifulSoup
 import requests
 
 from accounts import protect, reveal
-from sources import GALLERY_PROFILE_PREFIX
+from sources import AO3_BASE, LOFTER_TAG_API, GALLERY_PROFILE_PREFIX, lofter_session_cookie
 
 PREFIX = GALLERY_PROFILE_PREFIX
 BROWSERS = {"msedge.exe", "chrome.exe", "brave.exe", "vivaldi.exe"}
@@ -75,6 +75,35 @@ def read_page(reference, site, url, proxy, params=None):
         if site=='ExHentai':
             share_gallery_login(context)
         return navigate(context,url)
+
+
+def read_ao3(reference, url, proxy, params=None):
+    parts = urlsplit(url)
+    if f"{parts.scheme}://{parts.netloc}" != AO3_BASE:
+        raise ValueError("AO3 订阅地址无效")
+    if params:
+        url += "?" + urlencode(params)
+    from playwright.sync_api import Error
+    try:
+        with background(directory(reference.removeprefix(PREFIX)), proxy) as context:
+            page = context.new_page()
+            response = page.goto(url, wait_until="domcontentloaded", timeout=25000)
+            if response is None or urlsplit(response.url).netloc != parts.netloc:
+                raise ValueError("AO3 未返回订阅页面")
+            result = requests.Response()
+            result.status_code = response.status
+            result.headers.update(response.headers)
+            result.url = response.url
+            result._content = response.body()
+            return result
+    except Error:
+        raise ValueError("AO3 专用浏览器无法读取订阅，请检查网络并在设置中重新连接") from None
+
+
+def read_lofter_cookie(reference, proxy):
+    with background(directory(reference.removeprefix(PREFIX)), proxy) as context:
+        return lofter_session_cookie("; ".join(f"{cookie['name']}={cookie['value']}"
+                                               for cookie in context.cookies(LOFTER_TAG_API)))
 
 
 def navigate(context,url):
@@ -187,7 +216,7 @@ def verified(site,response):
 
 
 def pending_file(site):
-    return directory('0'*32).parent / {'E-Hentai':'pending-eh','ExHentai':'pending-ex'}[site]
+    return directory('0'*32).parent / {'E-Hentai':'pending-eh','ExHentai':'pending-ex', 'AO3':'pending-ao3', 'LOFTER':'pending-lofter'}[site]
 
 
 def pending_profile(site):
@@ -228,9 +257,9 @@ def close_login_windows(pid):
         win32gui.PostMessage(hwnd,win32con.WM_CLOSE,0,0)
 
 
-def login(site, proxy, cancel, finish, progress):
+def login(site, proxy, cancel, finish, progress, *, url=None, verify=None, saved=""):
     browser=default_browser()
-    key=pending_profile(site)
+    key=saved.removeprefix(PREFIX) if saved.startswith(PREFIX) else pending_profile(site)
     profile=directory(key)
     reference=PREFIX+key
     browser_file=profile/'browser.txt'
@@ -244,8 +273,8 @@ def login(site, proxy, cancel, finish, progress):
     if proxy:
         args.append("--proxy-server="+proxy)
     # The site's protected home page supplies the correct post-login return target.
-    args.append(CHECK['E-Hentai'])
-    if site=='ExHentai':
+    args.append(url or CHECK['E-Hentai'])
+    if site=='ExHentai' and not url:
         args.append(CHECK[site])
     proc=subprocess.Popen(args)
     had_window=False
@@ -260,11 +289,14 @@ def login(site, proxy, cancel, finish, progress):
         cancel.wait(.25)
     if cancel.is_set():
         return None
-    progress("正在验证画廊访问…")
+    progress("正在验证后台访问…" if verify else "正在验证画廊访问…")
     try:
         proc.wait(timeout=12)
     except subprocess.TimeoutExpired:
         raise ValueError("专用浏览器仍在使用登录资料。请关闭它的所有窗口，再点默认浏览器登录重试。资料已保留。") from None
+    if verify:
+        verify(reference)
+        return protect(reference)
     response=read_page(reference,site,CHECK[site],proxy)
     if not verified(site,response):
         if response.status_code==401:

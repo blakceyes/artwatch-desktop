@@ -6,6 +6,7 @@ import android.net.Uri
 import android.webkit.CookieManager
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import kotlinx.coroutines.CancellationException
@@ -23,6 +24,8 @@ import kotlin.coroutines.resume
 
 internal const val PIXIV_ORIGIN = "https://www.pixiv.net"
 internal const val PIXIV_ACCOUNT_URL = "$PIXIV_ORIGIN/ajax/user/extra"
+internal const val AO3_ORIGIN = "https://archiveofourown.org"
+internal const val LOFTER_TAG_SERVICE = "https://www.lofter.com/dwr/call/plaincall/TagBean.search.dwr"
 
 internal fun pixivSessionToken(): String =
     CookieManager.getInstance().getCookie(PIXIV_ACCOUNT_URL).orEmpty()
@@ -33,29 +36,34 @@ internal fun pixivAccountId(session: String): String = session.substringBefore('
     .takeIf { '_' in session && session.substringAfter('_').isNotEmpty() && it.matches(Regex("[0-9]*[1-9][0-9]*")) }
     .orEmpty()
 
-private fun Uri.isPixivWebOrigin() =
-    scheme == "https" && host == "www.pixiv.net" && port in listOf(-1, 443) && userInfo == null
+private fun Uri.isWebOrigin(origin: String) =
+    scheme == "https" && host == Uri.parse(origin).host && port in listOf(-1, 443) && userInfo == null
 
 // Chaquopy calls get from its worker thread. WebView stays on the Android main thread.
-class PixivWebSession internal constructor(private val context: Context, private val uid: String) {
+class SiteWebSession internal constructor(private val context: Context, private val uid: String? = null) {
+    private val origin = if (uid == null) AO3_ORIGIN else PIXIV_ORIGIN
     private var browser: WebView? = null
     private var pageReady: CompletableDeferred<Boolean>? = null
+    private var pageError: JSONObject? = null
     private var unusable = false
 
     fun get(url: String): String = runBlocking { read(url).toString() }
 
     internal suspend fun read(url: String): JSONObject = withContext(Dispatchers.Main.immediate) {
         val target = Uri.parse(url)
-        require(target.isPixivWebOrigin() && target.path.orEmpty().startsWith("/ajax/") && target.fragment == null)
-        if (pixivAccountId(pixivSessionToken()) != uid || uid.isEmpty()) return@withContext failure("session")
+        require(target.isWebOrigin(origin) && target.fragment == null)
+        if (uid != null) {
+            require(target.path.orEmpty().startsWith("/ajax/"))
+            if (!pixivSessionValid()) return@withContext failure("session")
+        }
         if (unusable) return@withContext failure("network")
         try {
             val view = browser ?: open()
             val ready = pageReady ?: return@withContext failure("network")
             val result = withTimeoutOrNull(15_000) {
-                if (ready.await()) request(view, url) else failure("network")
+                if (ready.await()) request(view, url) else pageError ?: failure("network")
             }
-            if (pixivAccountId(pixivSessionToken()) != uid) return@withContext failure("session")
+            if (uid != null && !pixivSessionValid()) return@withContext failure("session")
             if (result != null) return@withContext result
             unusable = true
             failure("network")
@@ -66,6 +74,8 @@ class PixivWebSession internal constructor(private val context: Context, private
             failure("network")
         }
     }
+
+    private fun pixivSessionValid() = !uid.isNullOrEmpty() && pixivAccountId(pixivSessionToken()) == uid
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun open(): WebView {
@@ -79,41 +89,52 @@ class PixivWebSession internal constructor(private val context: Context, private
             settings.loadsImagesAutomatically = false
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                    val blocked = request.isForMainFrame && !request.url.isPixivWebOrigin()
+                    val blocked = request.isForMainFrame && !request.url.isWebOrigin(origin)
                     if (blocked) ready.complete(false)
                     return blocked
                 }
                 override fun onPageFinished(view: WebView, url: String) {
-                    ready.complete(view.url == url && Uri.parse(url).isPixivWebOrigin())
+                    ready.complete(view.url == url && Uri.parse(url).isWebOrigin(origin))
                 }
                 override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
                     if (request.isForMainFrame) ready.complete(false)
                 }
+                override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, error: WebResourceResponse) {
+                    if (uid != null || !request.isForMainFrame) return
+                    val headers = error.responseHeaders.orEmpty()
+                    pageError = JSONObject().put("status", error.statusCode).put("url", request.url.toString())
+                        .put("challenge", headers.entries.any { (name, value) ->
+                            name.equals("cf-mitigated", ignoreCase = true) && value.equals("challenge", ignoreCase = true)
+                        }).put("retryAfter", headers.entries.firstOrNull { it.key.equals("Retry-After", true) }?.value)
+                    ready.complete(false)
+                }
             }
             browser = this
             // Use a lightweight page on the same origin for requests using the normal cookie jar.
-            loadUrl("$PIXIV_ORIGIN/robots.txt")
+            loadUrl(if (uid == null) "$AO3_ORIGIN/" else "$PIXIV_ORIGIN/robots.txt")
         }
     }
 
     private suspend fun request(view: WebView, url: String): JSONObject {
-        if (view.url?.let(Uri::parse)?.isPixivWebOrigin() != true) return failure("session")
+        if (view.url?.let(Uri::parse)?.isWebOrigin(origin) != true) return failure("session")
         val key = JSONObject.quote("artwatch_" + UUID.randomUUID())
         val target = JSONObject.quote(url)
+        val options = if (uid == null) "credentials: 'same-origin'" else """
+            credentials: 'same-origin', redirect: 'manual',
+            headers: {Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest'}
+        """.trimIndent()
+        val readBody = if (uid == null) "await response.text()" else "json ? await response.text() : null"
         val started = evaluate(view, """
             (() => {
-              if (location.origin !== '$PIXIV_ORIGIN') return false;
-              fetch($target, {
-                credentials: 'same-origin',
-                redirect: 'manual',
-                headers: {Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest'}
-              }).then(async response => {
+              if (location.origin !== '$origin') return false;
+              fetch($target, {$options}).then(async response => {
                 const json = (response.headers.get('Content-Type') || '').includes('json');
                 window[$key] = {
                   status: response.status,
+                  url: response.url,
                   retryAfter: response.headers.get('Retry-After'),
                   challenge: response.headers.get('cf-mitigated') === 'challenge',
-                  body: json ? await response.text() : null
+                  body: $readBody
                 };
               }).catch(() => { window[$key] = {failure: 'network'}; });
               return true;
@@ -123,7 +144,7 @@ class PixivWebSession internal constructor(private val context: Context, private
         while (true) {
             val result = evaluate(view, """
                 (() => {
-                  if (location.origin !== '$PIXIV_ORIGIN') return {failure: 'session'};
+                  if (location.origin !== '$origin') return {failure: 'session'};
                   const result = window[$key];
                   delete window[$key];
                   return result;
@@ -144,6 +165,7 @@ class PixivWebSession internal constructor(private val context: Context, private
         browser?.destroy()
         browser = null
         pageReady = null
+        pageError = null
     }
 
     private fun failure(reason: String) = JSONObject().put("failure", reason)

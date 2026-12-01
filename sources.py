@@ -1,10 +1,13 @@
+import json
 import re
 import time
 import unicodedata
 from datetime import timezone
 from email.utils import parsedate_to_datetime
+from http.cookies import SimpleCookie, CookieError
 from dataclasses import dataclass
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit, urlunsplit
+from xml.etree import ElementTree
 
 import requests
 from bs4 import BeautifulSoup
@@ -12,6 +15,100 @@ from bs4 import BeautifulSoup
 
 GALLERY_PROFILE_PREFIX = "artwatch-profile:"
 PIXIV_BASE = "https://www.pixiv.net"
+AO3_BASE = "https://archiveofourown.org"
+AO3_HOSTS = {"archiveofourown.org", "www.archiveofourown.org", "archiveofourown.gay"}
+LOFTER_API = "https://api.lofter.com/v2.0/blogHomePage.api"
+LOFTER_BASE = "https://www.lofter.com"
+LOFTER_TAG_API = LOFTER_BASE + "/dwr/call/plaincall/TagBean.search.dwr"
+LOFTER_HOST = r"([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.lofter\.com"
+LIST_DETAIL_SITES = ("AO3", "LOFTER")
+GALLERY_KINDS = ("作者", "标签组合", "全部新作")
+SUBSCRIPTION_KINDS = {
+    "Pixiv": GALLERY_KINDS[:2],
+    "E-Hentai": GALLERY_KINDS,
+    "ExHentai": GALLERY_KINDS,
+    "E-Hentai + ExHentai": GALLERY_KINDS,
+    "AO3": ("作者", "标签"),
+    "LOFTER": ("作者", "标签"),
+}
+AO3_TAG_ESCAPES = str.maketrans({"/": "*s*", "&": "*a*", ".": "*d*", "?": "*q*", "#": "*h*"})
+AO3_USER_PATH = r"/users/([a-zA-Z0-9_]+)(?:/pseuds/([^/]+))?"
+ATOM = "{http://www.w3.org/2005/Atom}"
+
+
+def subscription_query(site, kind, query):
+    if kind not in SUBSCRIPTION_KINDS.get(site, ()):
+        raise ValueError("请选择订阅来源和类型")
+    if kind == "全部新作":
+        return kind
+    query = query.strip()
+    if not query or site in LIST_DETAIL_SITES and re.search(r"[\x00-\x1f\x7f]", query):
+        raise ValueError("请输入订阅条件")
+    if site == "Pixiv" and kind == "作者":
+        match = re.fullmatch(r"(?:(?:https?://)?(?:www\.)?pixiv\.net/(?:[a-z]{2}/)?users/)?([0-9]+)/?(?:[?#].*)?", query)
+        if not match:
+            raise ValueError("请输入 Pixiv 数字 ID 或画师主页链接")
+        return match[1]
+    if site == "AO3":
+        return ao3_query(kind, query)
+    if site == "LOFTER":
+        return lofter_query(kind, query)
+    return query
+
+
+def ao3_query(kind, query):
+    is_link = "://" in query or re.match(r"(?:www\.)?archiveofourown\.(?:org|gay)/", query, re.I)
+    path = ""
+    if is_link:
+        parts = urlsplit(query if "://" in query else "https://" + query)
+        if parts.scheme not in ("http", "https") or parts.netloc.lower() not in AO3_HOSTS:
+            raise ValueError("请输入 AO3 官方站点链接")
+        path = parts.path.rstrip("/")
+    if kind == "作者":
+        path = path.removesuffix("/profile").removesuffix("/works") if is_link else "/users/" + query
+        match = re.fullmatch(AO3_USER_PATH, path)
+        if match:
+            user, pseud = match.groups()
+            if pseud is None:
+                return f"/users/{user}/works"
+            name = unquote(pseud)
+            if name not in (".", "..") and "/" not in name and not re.search(r"[\x00-\x1f\x7f]", name):
+                return f"/users/{user}/pseuds/{quote(name, safe='')}/works"
+        raise ValueError("请输入 AO3 用户名、作者主页或作品列表链接")
+    if is_link:
+        if re.fullmatch(r"/tags/[0-9]+/feed\.atom", path):
+            return path
+        match = re.fullmatch(r"/tags/([^/]+)(?:/works)?", path)
+        if not match:
+            raise ValueError("请输入 AO3 标签名称、标签页或 Atom 链接")
+        query = unquote(match[1])
+    return f"/tags/{quote(query.translate(AO3_TAG_ESCAPES), safe='*')}/works"
+
+
+def lofter_query(kind, query):
+    if kind == "作者":
+        parts = urlsplit(query if "://" in query else "https://" + query)
+        match = re.fullmatch(LOFTER_HOST, parts.netloc.lower())
+        if parts.scheme in ("http", "https") and match and match[1] != "www" and parts.path.rstrip("/") in ("", "/view", "/archive"):
+            return match[1]
+        if re.fullmatch(LOFTER_HOST, query.lower() + ".lofter.com") and query.lower() != "www":
+            return query.lower()
+        raise ValueError("请输入 LOFTER 博主域名前缀或个人主页链接")
+    if "://" not in query and not re.match(r"(?:www\.)?lofter\.com/", query, re.I):
+        return query
+    parts = urlsplit(query if "://" in query else "https://" + query)
+    if parts.scheme in ("https", "http") and parts.netloc.lower() in ("www.lofter.com", "lofter.com"):
+        tag = re.fullmatch(r"/tag/([^/]+)(?:/new)?/?", parts.path)
+        if tag and unquote(tag[1]).strip():
+            return unquote(tag[1]).strip()
+    match = re.fullmatch(r"(.*?/lofter/tag/)([^/]+)(?:/new)?/?", parts.path)
+    if parts.scheme != "https" or not parts.hostname or parts.username is not None or not match:
+        raise ValueError("请输入 LOFTER 标签名、标签页或 RSSHub HTTPS 源")
+    name = unquote(match[2])
+    if not name.strip() or name in (".", ".."):
+        raise ValueError("RSSHub 订阅链接中缺少 LOFTER 标签")
+    name = quote(name, safe="")
+    return urlunsplit(("https", parts.netloc.lower(), match[1] + name + "/new", parts.query, ""))
 
 
 def pixiv_session_headers(cookie):
@@ -34,6 +131,29 @@ def retry_delay(value):
             return max(0, int(date.replace(tzinfo=date.tzinfo or timezone.utc).timestamp() - time.time()))
         except (ValueError, TypeError, OverflowError):
             return 0
+
+
+def lofter_session_cookie(header):
+    if not header.isascii() or any(ord(char) < 32 or ord(char) == 127 for char in header):
+        raise ValueError("LOFTER 登录信息无效，请在设置中重新登录")
+    jar = SimpleCookie()
+    try:
+        jar.load(header)
+    except CookieError:
+        pass
+    selected = [f"{name}={item.coded_value}" for name, item in jar.items()
+                if name.startswith("LOFTER_SESS") and item.value]
+    if not selected:
+        raise ValueError("请在设置中登录 LOFTER，再检查标签订阅")
+    return "; ".join(selected)
+
+
+def connection_url(site, query):
+    if site == "AO3":
+        return AO3_BASE + ("/works" if query.endswith("/feed.atom") else query)
+    if site == "LOFTER":
+        return LOFTER_BASE + "/tag/" + quote(query, safe="") + "/new"
+    raise ValueError("请选择 AO3 或 LOFTER")
 
 
 def pixiv_body(response):
@@ -189,7 +309,14 @@ def suggest(site, word, proxy=""):
     return [f'{row["ns"]}:{row["tn"]}' for row in tags.values()][:10] if tags else []
 
 
-def fetch(site, kind, query, proxy, stream, cursor, cookie, *, pixiv_get=None):
+def fetch(site, kind, query, proxy, stream, cursor, cookie, *, pixiv_get=None, ao3_get=None):
+    if site == "AO3":
+        if cookie.startswith(GALLERY_PROFILE_PREFIX):
+            from gallery_session import read_ao3
+            ao3_get = lambda url, params: read_ao3(cookie, url, proxy, params)
+        return ao3_fetch(query, cursor, proxy, ao3_get)
+    if site == "LOFTER":
+        return lofter_fetch(kind, query, cursor, proxy, cookie)
     params = {}
     rating = None
     if site == "Pixiv":
@@ -265,4 +392,257 @@ def novel(i, title):
     if not i.isdecimal():
         raise ValueError("小说编号异常")
     return f"n:{i}", title or f"小说 #{i}", f"https://www.pixiv.net/novel/show.php?id={i}"
+
+
+def public_response(request, url, proxy, *, headers=None, **kwargs):
+    headers = {"User-Agent": "ArtWatch/0.2 (personal update notifier)", **(headers or {})}
+    return request(url, headers=headers,
+                       allow_redirects=False, proxies={"https": proxy} if proxy else None,
+                       timeout=(8, 16), **kwargs)
+
+
+def check_public_response(response, *, ao3=False):
+    if ao3 and response.headers.get("cf-mitigated", "").lower() == "challenge":
+        raise SitePause("AO3 要求浏览器验证，请在设置中连接 AO3", retry_delay(response.headers.get("Retry-After")))
+    if response.status_code in (429, 503):
+        raise SitePause(f"站点返回 HTTP {response.status_code}", retry_delay(response.headers.get("Retry-After")))
+    if response.status_code in (401, 403, 404):
+        raise ValueError(f"无法访问订阅来源（HTTP {response.status_code}），请检查地址和访问权限")
+    response.raise_for_status()
+    return response
+
+
+def ao3_fetch(path, cursor, proxy, browser_get=None):
+    atom = path.endswith("/feed.atom")
+    params = None if atom else {"work_search[sort_column]": "created_at", "work_search[sort_direction]": "desc", "page": cursor or "1"}
+    url = AO3_BASE + path
+    for _ in range(3):
+        response = browser_get(url, params) if browser_get else public_response(requests.get, url, proxy, params=params)
+        check_public_response(response, ao3=True)
+        if not response.is_redirect:
+            if urlsplit(response.url or url).path in ("/users/login", "/lost_cookie"):
+                raise ValueError("请在设置中重新连接 AO3 并确认登录状态")
+            if atom:
+                return feed_page(response.content, "AO3")
+            return ao3_page(response.content, int(params["page"]))
+        target = urlsplit(urljoin(url, response.headers["Location"]))
+        if target.scheme != "https" or target.netloc.lower() not in AO3_HOSTS or not re.fullmatch(r"/tags/[^/]+/works/?", target.path):
+            break
+        url = AO3_BASE + target.path
+    raise ValueError("无法打开 AO3 作品列表，请检查作者或标签是否有公开作品列表")
+
+
+def ao3_work(link):
+    parts = urlsplit(link)
+    match = re.fullmatch(r"/works/([0-9]+)/?", parts.path)
+    if match and (not parts.netloc or parts.netloc.lower() in AO3_HOSTS):
+        ident = match[1]
+        return ident, f"{AO3_BASE}/works/{ident}"
+    raise ValueError("AO3 返回了无法识别的作品链接")
+
+
+def ao3_page(html, number):
+    soup = BeautifulSoup(html, "html.parser")
+    listing = soup.select_one("ol.work.index")
+    if listing is None:
+        raise ValueError("无法识别 AO3 作品列表，请检查站点是否可访问")
+    items, details = {}, {}
+    for row in listing.find_all("li", recursive=False):
+        if "mystery" in row.get("class", ()):
+            continue
+        link = row.select_one("h4.heading a[href^='/works/']")
+        if link is None:
+            raise ValueError("AO3 作品列表格式已变化")
+        ident, url = ao3_work(link["href"])
+        items[ident] = (ident, link.get_text(" ", strip=True) or f"作品 #{ident}", url)
+        authors = [a.get_text(" ", strip=True) for a in row.select('h4.heading a[rel~="author"]')]
+        tags = [a.get_text(" ", strip=True) for a in row.select("h5.fandoms a.tag, ul.tags a.tag")]
+        details[ident] = list_details(authors, tags)
+    next_link = soup.select_one('.pagination a[rel~="next"][href], .pagination .next a[href]')
+    cursor = ""
+    if next_link:
+        cursor = parse_qs(urlsplit(next_link.get("href", "")).query).get("page", [""])[0]
+        if cursor != str(number + 1):
+            raise ValueError("AO3 下一页地址已变化")
+    return Page(list(items.values()), cursor, details=details)
+
+
+def lofter_work(link):
+    parts = urlsplit(link)
+    match = re.fullmatch(r"/post/([0-9a-f]+)_([0-9a-f]+)/?", parts.path, re.I)
+    if parts.scheme in ("http", "https") and re.fullmatch(LOFTER_HOST, parts.netloc.lower()) and match:
+        token = "_".join(match.groups()).lower()
+        return str(int(match[2], 16)), f"https://{parts.netloc.lower()}/post/{token}"
+    raise ValueError("LOFTER 返回了无法识别的文章链接")
+
+
+def lofter_fetch(kind, query, cursor, proxy, cookie=""):
+    if kind == "标签":
+        if query.startswith("https://"):
+            response = check_public_response(public_response(requests.get, query, proxy))
+            return feed_page(response.content, "LOFTER")
+        if cookie.startswith(GALLERY_PROFILE_PREFIX):
+            from gallery_session import read_lofter_cookie
+            cookie = read_lofter_cookie(cookie, proxy)
+        return lofter_tag_fetch(query, proxy, cookie)
+    limit = 50
+    offset = int(cursor or 0)
+    response = check_public_response(public_response(requests.post, LOFTER_API, proxy, params={"product": "lofter-iphone-10.0.0"},
+                               data={"blogdomain": f"{query}.lofter.com", "checkpwd": 1, "following": 0,
+                                     "limit": limit, "method": "getPostLists", "needgetpoststat": 1,
+                                     "offset": offset, "postdigestnew": 1, "supportposttypes": "1,2,3,4,5,6"}))
+    body = response.json()
+    if body["meta"]["status"] != 200:
+        raise ValueError("无法读取 LOFTER 博主的公开文章，请检查域名和访问权限")
+    result = body["response"]
+    posts = result["posts"]
+    if not isinstance(posts, list):
+        raise ValueError("LOFTER 文章列表格式已变化")
+    items, details, published = {}, {}, {}
+    for row in posts:
+        post = row["post"]
+        item, detail = lofter_post(post, query)
+        ident = item[0]
+        items[ident], details[ident] = item, detail
+        if post.get("publishTime"):
+            published[ident] = int(post["publishTime"]) / 1000
+    next_offset = ""
+    if len(posts) >= limit:
+        reported = result.get("offset")
+        if not isinstance(reported, int) or reported <= offset:
+            raise ValueError("LOFTER 下一页位置已变化")
+        next_offset = str(reported)
+    return Page(list(items.values()), next_offset, published=published, details=details)
+
+
+def lofter_post(post, fallback):
+    ident, url = lofter_work(post["blogPageUrl"])
+    author = (post.get("blogInfo") or {}).get("blogNickName")
+    title = (post.get("title") or post.get("noticeLinkTitle") or "").strip()
+    if not title:
+        title = BeautifulSoup(post.get("digest") or "", "html.parser").get_text(" ", strip=True)[:100]
+    tags = post.get("tagList")
+    if not isinstance(tags, list):
+        tags = (post.get("tag") or "").split(",")
+    return (ident, title or f"{author or fallback}的文章", url), list_details([author], tags)
+
+
+def lofter_tag_fetch(tag, proxy, cookie):
+    header = lofter_session_cookie(cookie)
+    limit = 20
+    name = quote(tag, safe="")
+    params = ("string:" + name, "number:0", "string:", "string:new", "boolean:false",
+              "number:0", f"number:{limit}", "number:0", "number:0")
+    response = public_response(requests.post, LOFTER_TAG_API, proxy,
+                               headers={"Cookie": header, "Referer": LOFTER_BASE + "/tag/" + name},
+                               data={"callCount": "1", "scriptSessionId": "", "httpSessionId": "",
+                                     "c0-scriptName": "TagBean", "c0-methodName": "search", "c0-id": "0", "batchId": "1",
+                                     **{f"c0-param{index}": value for index, value in enumerate(params)}})
+    if response.is_redirect or response.status_code in (401, 403):
+        raise ValueError("LOFTER 标签会话不可用，请在设置中重新登录 LOFTER")
+    check_public_response(response)
+    page = lofter_tag_page(response.content.decode("utf-8-sig"), limit)
+    if not page.items:
+        # LOFTER also returns an empty callback when the Cookie has expired.
+        tag_page = public_response(requests.get, connection_url("LOFTER", tag), proxy, headers={"Cookie": header})
+        if tag_page.is_redirect or tag_page.status_code in (401, 403):
+            raise ValueError("LOFTER 标签会话不可用，请在设置中重新登录 LOFTER")
+        check_public_response(tag_page)
+        if not tag_page.content.strip():
+            raise ValueError("未能确认 LOFTER 标签页，请在设置中重新登录 LOFTER")
+    return page
+
+
+# DWR emits JavaScript assignments. Read the data fields as literals without running the response.
+DWR_STRING = r'"(?:[^"\\]|\\[\s\S])*"'
+DWR_STATEMENT = re.compile(
+    r'''dwr\.engine\._remoteHandleCallback\(\s*['"]?\d+['"]?\s*,\s*['"]?0['"]?\s*,\s*(?P<result>s\d+|\[[^\]]*\])\s*\)\s*;'''
+    rf'|(?P<object>s\d+)\.(?P<field>\w+)\s*=\s*(?P<value>{DWR_STRING}|s\d+|\d+|null)\s*;'
+    r'|var\s+(?P<array>s\d+)\s*=\s*\[\s*\]\s*;'
+    r'|(?P<indexed>s\d+)\[(?P<index>\d+)\]\s*=\s*(?P<ref>s\d+)\s*;'
+    rf'|{DWR_STRING}'
+)
+DWR_ESCAPE = re.compile(r'''\\(?:x([0-9a-fA-F]{2})|(')|.)''', re.S)
+
+
+def lofter_tag_page(script, limit):
+    callback = None
+    arrays, fields = {}, {}
+    allowed = {"post", "blogPageUrl", "title", "noticeLinkTitle", "blogInfo", "blogNickName", "tag", "digest", "publishTime"}
+    for statement in DWR_STATEMENT.finditer(script):
+        if statement["result"] is not None:
+            callback = statement["result"]
+            break
+        if statement["array"]:
+            arrays[statement["array"]] = {}
+        if statement["indexed"] in arrays:
+            arrays[statement["indexed"]][int(statement["index"])] = statement["ref"]
+        if statement["field"] in allowed:
+            value = statement["value"]
+            if value.startswith('"'):
+                value = json.loads(DWR_ESCAPE.sub(lambda m: r"\u00" + m[1] if m[1] else m[2] or m[0], value))
+            elif value == "null":
+                value = None
+            fields.setdefault(statement["object"], {})[statement["field"]] = value
+    if callback is None:
+        raise ValueError("LOFTER 未返回标签列表，请在设置中重新登录或稍后重试")
+    if callback.startswith("["):
+        refs = [ref.strip() for ref in callback[1:-1].split(",")] if callback[1:-1].strip() else []
+    elif callback in arrays:
+        refs = [ref for _, ref in sorted(arrays[callback].items())]
+    else:
+        raise ValueError("LOFTER 标签列表格式已变化")
+    if not all(re.fullmatch(r"s\d+", ref) for ref in refs):
+        raise ValueError("LOFTER 标签列表格式已变化")
+    items, details, published = {}, {}, {}
+    for ref in refs:
+        row = fields.get(ref, {})
+        post = dict(fields.get(row.get("post") or ref, {}))
+        if not post.get("blogPageUrl"):
+            raise ValueError("LOFTER 标签文章格式已变化")
+        post["blogInfo"] = fields.get(post.get("blogInfo"), {})
+        item, detail = lofter_post(post, "LOFTER")
+        ident = item[0]
+        items[ident], details[ident] = item, detail
+        if str(post.get("publishTime", "")).isdigit():
+            published[ident] = int(post["publishTime"]) / 1000
+    return Page(list(items.values()), limited=len(refs) >= limit, published=published, details=details)
+
+
+def list_details(authors, tags):
+    return {"author": "、".join(dict.fromkeys(a for a in authors if a)) or None,
+            "tags": list(dict.fromkeys(t.strip() for t in tags if isinstance(t, str) and t.strip()))}
+
+
+def feed_page(xml, site):
+    error = ("无法读取 LOFTER 标签源，请确认 RSSHub 已配置 LOFTER_COOKIE"
+             if site == "LOFTER" else "无法读取 AO3 标签的 Atom 源")
+    try:
+        root = ElementTree.fromstring(xml)
+    except ElementTree.ParseError as exc:
+        raise ValueError(error) from exc
+    items, details = {}, {}
+    if site == "AO3" and root.tag == ATOM + "feed":
+        for row in root.findall(ATOM + "entry"):
+            link = next((a.get("href", "") for a in row.findall(ATOM + "link")
+                         if a.get("rel", "alternate") == "alternate"), "")
+            ident, url = ao3_work(link)
+            title = row.findtext(ATOM + "title", "").strip()
+            items[ident] = (ident, title or f"作品 #{ident}", url)
+            summary = BeautifulSoup(row.findtext(ATOM + "summary", ""), "html.parser")
+            authors = [a.text or "" for a in row.findall(ATOM + "author/" + ATOM + "name")]
+            tags = [a.get_text(" ", strip=True) for a in summary.select("ul:last-child li a[href*='/tags/']")]
+            details[ident] = list_details(authors, tags)
+        limit = 25
+    elif site == "LOFTER" and root.tag == "rss" and root.find("channel") is not None:
+        for row in root.findall("channel/item"):
+            ident, url = lofter_work(row.findtext("link", "").strip())
+            title = row.findtext("title", "").strip()
+            items[ident] = (ident, title or f"文章 #{ident}", url)
+            author = row.findtext("{http://purl.org/dc/elements/1.1/}creator") or row.findtext("author")
+            details[ident] = list_details([author], [a.text for a in row.findall("category")])
+        limit = 20
+    else:
+        raise ValueError(error)
+    return Page(list(items.values()), limited=len(items) >= limit, details=details)
 

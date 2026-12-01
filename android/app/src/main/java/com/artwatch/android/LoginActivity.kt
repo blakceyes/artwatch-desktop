@@ -47,7 +47,7 @@ class LoginActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         mode = intent.getStringExtra("mode").orEmpty()
-        if (mode !in setOf(WatchRuntime.PIXIV, WatchRuntime.OAUTH, WatchRuntime.PUBLIC) ||
+        if (mode !in setOf(WatchRuntime.PIXIV, WatchRuntime.OAUTH, WatchRuntime.PUBLIC, WatchRuntime.AO3, WatchRuntime.LOFTER) ||
             mode == WatchRuntime.OAUTH && !WatchRuntime.oauthConfigured) {
             finish()
             return
@@ -64,6 +64,8 @@ class LoginActivity : ComponentActivity() {
             text = when (mode) {
                 WatchRuntime.OAUTH -> "完成 Pixiv 登录后会自动返回"
                 WatchRuntime.PIXIV -> "请在此窗口登录。返回 Pixiv 主站后会自动验证。"
+                WatchRuntime.AO3 -> "请完成 AO3 要求的浏览器验证，再点「验证并保存」。"
+                WatchRuntime.LOFTER -> "请登录 LOFTER，确认标签页能打开，再点「验证并保存」。"
                 else -> getString(R.string.gallery_login_hint)
             }
             setPadding(24, 12, 24, 12)
@@ -83,6 +85,12 @@ class LoginActivity : ComponentActivity() {
         if (mode == WatchRuntime.PUBLIC) {
             val restricted = Button(this).apply { text = "打开里站"; setOnClickListener { openRestricted() } }
             controls.addView(restricted)
+        }
+        if (mode == WatchRuntime.AO3) {
+            controls.addView(Button(this).apply {
+                text = "登录 AO3"
+                setOnClickListener { web.loadUrl("$AO3_ORIGIN/users/login") }
+            })
         }
         layout.addView(controls)
         web = WebView(this).apply {
@@ -123,16 +131,40 @@ class LoginActivity : ComponentActivity() {
         layout.addView(web, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(layout)
         cookies.setAcceptCookie(true)
-        web.loadUrl(when (mode) {
+        if (mode == WatchRuntime.LOFTER) cookies.setAcceptThirdPartyCookies(web, true)
+        val target = when (mode) {
             WatchRuntime.PIXIV -> "https://accounts.pixiv.net/login?return_to=https%3A%2F%2Fwww.pixiv.net%2F"
             WatchRuntime.OAUTH -> oauthUrl()
+            WatchRuntime.AO3, WatchRuntime.LOFTER -> null
             else -> FORUM_LOGIN
-        })
+        }
+        if (target != null) {
+            web.loadUrl(target)
+        } else {
+            verify.isEnabled = false
+            lifecycleScope.launch {
+                try {
+                    val url = withContext(Dispatchers.IO) { WatchRuntime.browserTarget(applicationContext, mode) }
+                    if (allowed(Uri.parse(url))) web.loadUrl(url)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    status.text = watchError(error)
+                } finally {
+                    verify.isEnabled = true
+                }
+            }
+        }
     }
 
     private fun allowed(uri: Uri): Boolean = uri.scheme == "https" &&
         (uri.port == -1 || uri.port == 443) && uri.userInfo == null &&
-        uri.host in (if (mode == WatchRuntime.PUBLIC) galleryHosts else pixivHosts)
+        uri.host in when (mode) {
+            WatchRuntime.PUBLIC -> galleryHosts
+            WatchRuntime.AO3 -> setOf("archiveofourown.org", "www.archiveofourown.org")
+            WatchRuntime.LOFTER -> setOf("www.lofter.com", "lofter.com", "reg.163.com", "passport.163.com")
+            else -> pixivHosts
+        }
 
     private fun oauthUrl(): String {
         val random = ByteArray(32).also { SecureRandom().nextBytes(it) }
@@ -246,12 +278,21 @@ class LoginActivity : ComponentActivity() {
     }
 
     private fun verifyWebsite() {
-        if (mode == WatchRuntime.PIXIV) {
-            verifyPixiv(automatic = false)
-        } else if (galleryPublic.isEmpty()) {
-            verifyPublic(automatic = false)
-        } else {
-            verifyRestricted()
+        when (mode) {
+            WatchRuntime.PIXIV -> verifyPixiv(automatic = false)
+            WatchRuntime.AO3 -> {
+                cookies.flush()
+                val browser = SiteWebSession(applicationContext)
+                validate(mode, after = { browser.close() }) {
+                    WatchRuntime.verifySource(applicationContext, WatchRuntime.AO3, "", browser)
+                }
+            }
+            WatchRuntime.LOFTER -> {
+                cookies.flush()
+                val header = cookies.getCookie(LOFTER_TAG_SERVICE).orEmpty()
+                validate(mode) { WatchRuntime.verifySource(applicationContext, WatchRuntime.LOFTER, header) }
+            }
+            else -> if (galleryPublic.isEmpty()) verifyPublic(automatic = false) else verifyRestricted()
         }
     }
 
@@ -270,7 +311,7 @@ class LoginActivity : ComponentActivity() {
         verify.isEnabled = false
         status.text = "正在验证后台访问…"
         lifecycleScope.launch {
-            val browser = PixivWebSession(applicationContext, uid)
+            val browser = SiteWebSession(applicationContext, uid)
             try {
                 val account = browser.read(PIXIV_ACCOUNT_URL)
                 val worksUrl = "$PIXIV_ORIGIN/ajax/user/$uid/profile/all"
@@ -293,7 +334,7 @@ class LoginActivity : ComponentActivity() {
         }
     }
 
-    private fun validate(site: String, check: () -> String) {
+    private fun validate(site: String, after: suspend () -> Unit = {}, check: () -> String) {
         if (verifying) return
         verifying = true
         verify.isEnabled = false
@@ -314,6 +355,7 @@ class LoginActivity : ComponentActivity() {
             } catch (error: Exception) {
                 status.text = watchError(error)
             } finally {
+                after()
                 verifying = false
                 verify.isEnabled = true
             }
