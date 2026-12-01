@@ -7,7 +7,7 @@ from contextlib import closing
 
 import requests
 
-from mobile_accounts import app_page
+from mobile_accounts import app_page, pixiv_browser_get
 from sources import SitePause, detail_request, fetch
 from store import accept, connect, next_scan, scan_streams, schedule_round, setting
 
@@ -120,7 +120,7 @@ def record_failure(db, rule, error, now, interval):
                    (now + delay, message, rule["id"]))
 
 
-def step(path, pixiv_cookie, public_cookie, restricted_cookie, pixiv_token="", oauth_error=""):
+def step(path, pixiv_cookie, public_cookie, restricted_cookie, pixiv_token="", oauth_error="", browser=None):
     """Run one request, or return the next time at which queued work can run."""
     use_app_api = bool(pixiv_token or oauth_error)
     cookies = dict(zip(SITES, (pixiv_cookie, public_cookie, restricted_cookie)))
@@ -159,6 +159,9 @@ def step(path, pixiv_cookie, public_cookie, restricted_cookie, pixiv_token="", o
                 raise ValueError(oauth_error)
             if site == "Pixiv" and pixiv_token:
                 page = app_page(rule["kind"], rule["query"], stream, scan["cursor"], pixiv_token)
+            elif site == "Pixiv" and browser is not None:
+                page = fetch(site, rule["kind"], rule["query"], "", stream, scan["cursor"], "",
+                             pixiv_get=pixiv_browser_get(browser))
             else:
                 page = fetch(site, rule["kind"], rule["query"], "", stream, scan["cursor"], cookies[site])
             finished = int(time.time())
@@ -185,7 +188,7 @@ def mark_delivered(path, site, work):
         db.execute("UPDATE history SET pending=0 WHERE site=? AND work=?", (site, work))
 
 
-def detail(path, site, work, cookie, pixiv_token=""):
+def detail(path, site, work, cookie, pixiv_token="", browser=None):
     with closing(open_db(path)) as db:
         row = db.execute("SELECT * FROM history WHERE site=? AND work=?", (site, work)).fetchone()
         if row is None:
@@ -197,7 +200,8 @@ def detail(path, site, work, cookie, pixiv_token=""):
                     from mobile_accounts import app_detail
                     additional = app_detail(work, pixiv_token)
                 else:
-                    additional = detail_request(site, work, row["url"], "", cookie)
+                    additional = detail_request(site, work, row["url"], "", cookie,
+                                                pixiv_get=pixiv_browser_get(browser) if browser is not None else None)
             except (ValueError, requests.RequestException, SitePause):
                 if known:
                     return json.dumps(known)

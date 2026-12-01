@@ -122,7 +122,7 @@ def work_details(row):
     return dict(author=(row.get("user") or {}).get("name") or row.get("userName"), pages=pages, tags=tags)
 
 
-def detail_request(site, work, url, proxy, cookie):
+def detail_request(site, work, url, proxy, cookie, *, pixiv_get=None):
     headers = pixiv_session_headers(cookie) if site == "Pixiv" and cookie else ({"Cookie": cookie} if cookie else {})
     opts=dict(headers=headers,proxies={"https":proxy} if proxy else None,timeout=(6,15),allow_redirects=False)
     if site=="Pixiv":
@@ -130,7 +130,8 @@ def detail_request(site, work, url, proxy, cookie):
         if not ident.isdecimal():
             raise ValueError("作品编号无效")
         media="novel" if work.startswith("n:") else "illust"
-        response=requests.get(f"https://www.pixiv.net/ajax/{media}/{ident}",**opts)
+        endpoint = f"{PIXIV_BASE}/ajax/{media}/{ident}"
+        response = pixiv_get(endpoint) if pixiv_get else requests.get(endpoint, **opts)
         response.raise_for_status()
         body=pixiv_body(response)
         if str(body.get("id"))!=ident:
@@ -188,7 +189,7 @@ def suggest(site, word, proxy=""):
     return [f'{row["ns"]}:{row["tn"]}' for row in tags.values()][:10] if tags else []
 
 
-def fetch(site, kind, query, proxy, stream, cursor, cookie):
+def fetch(site, kind, query, proxy, stream, cursor, cookie, *, pixiv_get=None):
     params = {}
     rating = None
     if site == "Pixiv":
@@ -197,7 +198,7 @@ def fetch(site, kind, query, proxy, stream, cursor, cookie):
             url = f"{base}/ajax/user/{query}/profile/all"
         else:
             rating = required_rating(query)
-            if rating is not None and not cookie:
+            if rating is not None and not (cookie or pixiv_get):
                 raise ValueError("需要 Pixiv 登录 · 请在设置中连接账号")
             url = f"{base}/ajax/search/{stream}/{quote(query, safe='')}"
             params = dict(word=query, order="date_d", s_mode="s_tag_full", mode="r18" if rating else "all", p=int(cursor or 1))
@@ -216,7 +217,9 @@ def fetch(site, kind, query, proxy, stream, cursor, cookie):
             headers = pixiv_session_headers(cookie)
         else:
             headers["Cookie"] = cookie
-    if site!="Pixiv" and cookie.startswith(GALLERY_PROFILE_PREFIX):
+    if site == "Pixiv" and pixiv_get:
+        response = pixiv_get(url, params)
+    elif site!="Pixiv" and cookie.startswith(GALLERY_PROFILE_PREFIX):
         import gallery_session
         response=gallery_session.read_page(cookie,site,url,proxy,params)
     else:

@@ -111,6 +111,7 @@ internal object WatchRuntime {
     const val OAUTH = "PixivOAuth"
     private const val PIXIV_UID = "PixivWebUid"
     private const val PIXIV_WEB_ONLY = "PixivWebOnly"
+    private const val PIXIV_BROWSER_UID = "PixivBrowserUid"
     private const val RESTRICTED_STATUS = "restricted-status"
     val oauthConfigured get() = BuildConfig.PIXIV_CLIENT_ID.isNotBlank() && BuildConfig.PIXIV_CLIENT_SECRET.isNotBlank()
 
@@ -119,14 +120,14 @@ internal object WatchRuntime {
         return Python.getInstance()
     }
 
-    private fun mobile(context: Context, method: String, vararg args: Any): PyObject? {
+    private fun mobile(context: Context, method: String, vararg args: Any?): PyObject? {
         val path = context.getDatabasePath("watch.sqlite3")
         path.parentFile?.mkdirs()
         // Chaquopy represents a successful Python None return as Java null.
         return python(context).getModule("mobile").callAttr(method, path.absolutePath, *args)
     }
 
-    private fun mobileResult(context: Context, method: String, vararg args: Any): PyObject =
+    private fun mobileResult(context: Context, method: String, vararg args: Any?): PyObject =
         checkNotNull(mobile(context, method, *args)) { "Python did not return a value for $method" }
 
     private fun accounts(context: Context, method: String, vararg args: Any): PyObject =
@@ -182,6 +183,7 @@ internal object WatchRuntime {
         return mapOf(
             PIXIV to when {
                 vault.get(OAUTH).isNotEmpty() -> "已连接 · 应用授权"
+                vault.get(PIXIV_BROWSER_UID).isNotEmpty() -> "已连接 · Pixiv 网页会话"
                 vault.get(PIXIV_WEB_ONLY).isNotEmpty() -> "网页已登录 · 后台访问受限"
                 vault.get(PIXIV).isNotEmpty() -> "已连接 · 网页登录"
                 else -> "未连接"
@@ -192,26 +194,16 @@ internal object WatchRuntime {
         )
     }
 
-    @Synchronized fun saveWebPixiv(context: Context, header: String): Int? {
-        syncSystemProxy(context)
-        val verified = JSONObject(accounts(context, "verify_pixiv", header).toString())
-        if (verified.has("blocked")) return verified.getInt("status")
-        val uid = verified.getString("uid")
+    @Synchronized fun saveWebPixiv(context: Context, uid: String, accountResult: String, worksResult: String) {
+        python(context).getModule("mobile_accounts").callAttr("verify_pixiv_browser", accountResult, worksResult, uid)
         val vault = CredentialVault(context)
-        val oldUid = vault.get(PIXIV_UID).ifBlank {
-            vault.get(PIXIV).split(';').map(String::trim)
-                .firstOrNull { it.startsWith("PHPSESSID=") }.orEmpty()
-                .substringAfter('=').substringBefore('_')
-        }
+        val oldUid = vault.get(PIXIV_BROWSER_UID).ifBlank { vault.get(PIXIV_UID) }
         val changed = uid != oldUid || vault.get(OAUTH).isNotEmpty()
-        vault.save(PIXIV to verified.getString("cookie"), PIXIV_UID to uid, PIXIV_WEB_ONLY to "", OAUTH to "")
+        vault.save(PIXIV_BROWSER_UID to uid, PIXIV to "", PIXIV_UID to "", PIXIV_WEB_ONLY to "", OAUTH to "")
         mobile(context, "session_changed", PIXIV, changed)
-        return null
     }
 
-    @Synchronized fun noteWebOnlyPixiv(context: Context) {
-        CredentialVault(context).save(PIXIV_WEB_ONLY to "1")
-    }
+    @Synchronized fun browserUid(context: Context) = CredentialVault(context).get(PIXIV_BROWSER_UID)
 
     @Synchronized fun saveGallery(context: Context, public: String, restricted: String, checkRestricted: Boolean): String {
         syncSystemProxy(context)
@@ -233,7 +225,7 @@ internal object WatchRuntime {
     @Synchronized fun clear(context: Context, site: String) {
         val vault = CredentialVault(context)
         if (site == PIXIV) {
-            vault.save(PIXIV to "", PIXIV_UID to "", PIXIV_WEB_ONLY to "", OAUTH to "")
+            vault.save(PIXIV to "", PIXIV_UID to "", PIXIV_WEB_ONLY to "", PIXIV_BROWSER_UID to "", OAUTH to "")
             mobile(context, "session_changed", PIXIV, true)
         } else {
             vault.save(PUBLIC to "", RESTRICTED to "", RESTRICTED_STATUS to "")
@@ -252,7 +244,8 @@ internal object WatchRuntime {
     @Synchronized fun exchange(context: Context, code: String, verifier: String) {
         syncSystemProxy(context)
         val response = tokenResponse(context, code, verifier)
-        CredentialVault(context).save(OAUTH to response.toString(), PIXIV to "", PIXIV_UID to "", PIXIV_WEB_ONLY to "")
+        CredentialVault(context).save(OAUTH to response.toString(), PIXIV to "", PIXIV_UID to "",
+            PIXIV_WEB_ONLY to "", PIXIV_BROWSER_UID to "")
         mobile(context, "session_changed", PIXIV, true)
     }
 
@@ -268,7 +261,7 @@ internal object WatchRuntime {
         return refreshed.getString("access_token")
     }
 
-    @Synchronized fun step(context: Context): Long {
+    @Synchronized fun step(context: Context, browser: PixivWebSession?, browserUid: String): Long {
         syncSystemProxy(context)
         val vault = CredentialVault(context)
         var authError = ""
@@ -278,14 +271,17 @@ internal object WatchRuntime {
             authError = watchError(error)
             ""
         }
-        return mobileResult(context, "step", vault.get(PIXIV), vault.get(PUBLIC), vault.get(RESTRICTED), token, authError).toLong()
+        if (browserUid != vault.get(PIXIV_BROWSER_UID)) return -1
+        return mobileResult(context, "step", vault.get(PIXIV), vault.get(PUBLIC), vault.get(RESTRICTED), token,
+            authError, browser).toLong()
     }
 
-    @Synchronized fun detail(context: Context, work: Work): JSONObject {
+    @Synchronized fun detail(context: Context, work: Work, browser: PixivWebSession?, browserUid: String): JSONObject {
         syncSystemProxy(context)
         val vault = CredentialVault(context)
         val token = if (work.site == PIXIV) accessToken(context, vault) else ""
-        return JSONObject(mobileResult(context, "detail", work.site, work.id, vault.get(work.site), token).toString())
+        if (work.site == PIXIV && browserUid != vault.get(PIXIV_BROWSER_UID)) throw IllegalStateException()
+        return JSONObject(mobileResult(context, "detail", work.site, work.id, vault.get(work.site), token, browser).toString())
     }
 
     @Synchronized fun pending(context: Context): List<Work> = works(JSONArray(mobileResult(context, "pending").toString()))
@@ -362,18 +358,30 @@ class WatchWorker(context: Context, parameters: WorkerParameters) : CoroutineWor
         try {
             val stop = android.os.SystemClock.elapsedRealtime() + 100_000
             var next = -1L
+            var uid = ""
+            var browser: PixivWebSession? = null
             // Both workers share the same database and per-site cooldown.
             workerLock.lock()
             try {
                 while (android.os.SystemClock.elapsedRealtime() < stop) {
-                    next = WatchRuntime.step(applicationContext)
+                    val currentUid = WatchRuntime.browserUid(applicationContext)
+                    if (currentUid != uid) {
+                        browser?.close()
+                        uid = currentUid
+                        browser = if (uid.isEmpty()) null else PixivWebSession(applicationContext, uid)
+                    }
+                    next = WatchRuntime.step(applicationContext, browser, uid)
                     WatchJobs.deliver(applicationContext)
                     val wait = (next - System.currentTimeMillis() / 1000).coerceAtLeast(1)
                     if (next > 0 && wait > 45) break
                     if (next > 0) delay(wait * 1000)
                 }
             } finally {
-                workerLock.unlock()
+                try {
+                    browser?.close()
+                } finally {
+                    workerLock.unlock()
+                }
             }
             val now = System.currentTimeMillis() / 1000
             if ((next == -1L || next in now..(now + 45)) && runAttemptCount < 8) Result.retry()

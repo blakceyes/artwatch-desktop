@@ -3,15 +3,13 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import patch
-
-import requests
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app" / "src" / "main" / "python"))
 
 import mobile
 import mobile_accounts
-from sources import Page
+from sources import Page, SitePause
 
 
 def page(*ids, cursor=""):
@@ -60,41 +58,20 @@ class AndroidCheck(TestCase):
 
 
 class AndroidLogin(TestCase):
-    @patch("mobile_accounts.requests.get")
-    def test_pixiv_verification_uses_web_session_headers_and_discards_unrelated_cookies(self, get):
-        get.return_value.status_code = 200
-        get.return_value.headers = {}
-        get.return_value.is_redirect = False
-        get.return_value.json.return_value = {"error": False, "body": {"following": 0}}
-        result = json.loads(mobile_accounts.verify_pixiv(
-            "unrelated=odd value; PHPSESSID=42_example; p_ab_id=1"
-        ))
-        self.assertEqual(result, {"uid": "42", "cookie": "PHPSESSID=42_example; p_ab_id=1"})
-        self.assertEqual(get.call_args.kwargs["headers"]["Referer"], mobile_accounts.PIXIV + "/")
-        self.assertEqual(get.call_args.kwargs["headers"]["X-Requested-With"], "XMLHttpRequest")
+    def test_pixiv_requires_both_account_and_works_from_background_webview(self):
+        account = browser_response({"following": 0})
+        works = browser_response({"illusts": {}, "manga": [], "novels": []})
+        mobile_accounts.verify_pixiv_browser(account, works, "42")
+        with self.assertRaisesRegex(ValueError, "HTTP 403"):
+            mobile_accounts.verify_pixiv_browser(account, '{"status":403}', "42")
 
-    @patch("mobile_accounts.requests.get")
-    def test_pixiv_does_not_accept_a_guest_cookie(self, get):
-        with self.assertRaisesRegex(ValueError, "尚未收到 Pixiv 登录状态"):
-            mobile_accounts.verify_pixiv("PHPSESSID=0_example")
-        get.assert_not_called()
-
-    @patch("mobile_accounts.requests.get")
-    def test_pixiv_reports_background_rejection_after_web_session_arrives(self, get):
-        response = requests.Response()
-        response.status_code = 403
-        get.return_value = response
-        result = json.loads(mobile_accounts.verify_pixiv("PHPSESSID=42_example"))
-        self.assertEqual(result, {"blocked": "forbidden", "status": 403})
-
-    @patch("mobile_accounts.requests.get")
-    def test_pixiv_reports_browser_challenge_even_when_it_is_not_a_403(self, get):
-        response = requests.Response()
-        response.status_code = 503
-        response.headers["cf-mitigated"] = "challenge"
-        get.return_value = response
-        result = json.loads(mobile_accounts.verify_pixiv("PHPSESSID=42_example"))
-        self.assertEqual(result, {"blocked": "challenge", "status": 503})
+    def test_pixiv_redirect_requires_reconnection_and_challenge_pauses(self):
+        with self.assertRaisesRegex(ValueError, "重新连接"):
+            mobile_accounts.web_pixiv_response("https://www.pixiv.net/ajax/user/extra", '{"status":0}')
+        with self.assertRaises(SitePause) as raised:
+            mobile_accounts.web_pixiv_response("https://www.pixiv.net/ajax/user/extra",
+                                               '{"status":503,"challenge":true,"retryAfter":"60"}')
+        self.assertEqual(raised.exception.seconds, 60)
 
     @patch("mobile_accounts.website_get")
     def test_gallery_login_verifies_each_site_and_drops_stale_restricted_identity(self, get):
@@ -120,3 +97,23 @@ class AndroidLogin(TestCase):
         self.assertEqual(result.items, [("n:42", "Story", "https://www.pixiv.net/novel/show.php?id=42")])
         self.assertEqual(get.call_args.args[0], "/v1/search/novel")
         self.assertEqual(get.call_args.args[2]["offset"], 30)
+
+
+def browser_response(body):
+    return json.dumps({"status": 200, "body": json.dumps({"error": False, "body": body})})
+
+
+class AndroidPixivCheck(TestCase):
+    @patch("mobile.time.time", return_value=1000)
+    @patch("sources.requests.get")
+    def test_background_pixiv_query_uses_the_webview_and_persists_a_baseline(self, get, clock):
+        browser = Mock()
+        browser.get.return_value = browser_response({"illusts": {"123": None}, "manga": [], "novels": []})
+        with TemporaryDirectory() as folder:
+            path = str(Path(folder) / "watch.sqlite3")
+            mobile.add(path, "Pixiv", "作者", "42")
+            self.assertEqual(mobile.step(path, "", "", "", browser=browser), -1)
+            self.assertEqual(json.loads(mobile.state(path))["rules"][0]["ready"], 1)
+            self.assertEqual(json.loads(mobile.pending(path)), [])
+        browser.get.assert_called_once_with("https://www.pixiv.net/ajax/user/42/profile/all")
+        get.assert_not_called()

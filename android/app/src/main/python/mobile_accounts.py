@@ -3,12 +3,12 @@
 import json
 from datetime import datetime
 from http.cookies import CookieError, SimpleCookie
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
 
-from sources import PIXIV_BASE as PIXIV, Page, SitePause, gallery_page, pixiv_session_headers, required_rating, retry_delay, work_details
+from sources import PIXIV_BASE as PIXIV, Page, SitePause, gallery_page, pixiv_body, required_rating, retry_delay, work_details
 
 
 APP_API = "https://app-api.pixiv.net"
@@ -16,7 +16,6 @@ TOKEN_URL = "https://oauth.secure.pixiv.net/auth/token"
 PUBLIC = "https://e-hentai.org"
 RESTRICTED = "https://exhentai.org"
 IDENTITY = {"ipb_member_id", "ipb_pass_hash"}
-PIXIV_COOKIES = {"PHPSESSID", "p_ab_id", "yuid_b"}
 PUBLIC_COOKIES = IDENTITY | {"uconfig", "sk"}
 RESTRICTED_COOKIES = PUBLIC_COOKIES | {"igneous"}
 
@@ -37,38 +36,44 @@ def cookie_header(fields):
     return "; ".join(f"{key}={value}" for key, value in sorted(fields.items()))
 
 
-def verify_pixiv(header):
-    # Ignore unrelated browser cookies before parsing the account cookies.
-    selected = "; ".join(part.strip() for part in header.split(";")
-                         if part.partition("=")[0].strip() in PIXIV_COOKIES)
-    fields = cookie_fields(selected, PIXIV_COOKIES)
-    uid, _, session = fields.get("PHPSESSID", "").partition("_")
-    if not uid.isdecimal() or int(uid) == 0 or not session:
-        raise ValueError("尚未收到 Pixiv 登录状态。请在此窗口完成登录，等网页返回 Pixiv 后再验证。")
-    cookie = cookie_header(fields)
+def web_pixiv_response(url, browser_result):
+    result = json.loads(browser_result)
+    if result.get("failure") == "session" or result.get("status") in (0, 401):
+        raise ValueError("Pixiv 登录已失效，请在设置中重新连接。")
+    if result.get("failure"):
+        raise ValueError("Pixiv 网页请求超时或连接失败。")
+    status = result["status"]
+    if result.get("challenge") or status in (403, 429, 503):
+        raise SitePause(f"Pixiv 暂停查询（HTTP {status}），请在登录页确认站点提示。",
+                        retry_delay(result.get("retryAfter")))
+    if not 200 <= status < 300 or result.get("body") is None:
+        raise ValueError(f"Pixiv 未返回预期结果（HTTP {status}），请在登录页确认账号状态。")
+    response = requests.Response()
+    response.status_code = status
+    response.url = url
+    response.encoding = "utf-8"
+    response._content = result["body"].encode("utf-8")
+    return response
+
+
+def verify_pixiv_browser(account_result, works_result, uid):
     try:
-        response = requests.get(
-            PIXIV + "/ajax/user/extra",
-            headers=pixiv_session_headers(cookie),
-            allow_redirects=False, timeout=(8, 16),
-        )
-    except requests.RequestException:
-        raise ValueError("已收到 Pixiv 登录状态，但后台无法连接 Pixiv。请检查网络或系统代理后重试。") from None
-    if response.headers.get("cf-mitigated", "").lower() == "challenge":
-        return json.dumps({"blocked": "challenge", "status": response.status_code})
-    if response.status_code == 403:
-        return json.dumps({"blocked": "forbidden", "status": response.status_code})
-    if response.is_redirect or response.status_code == 401:
-        raise ValueError("Pixiv 未接受这次登录会话。请在登录页刷新后再验证。")
-    if not response.ok:
-        raise ValueError(f"Pixiv 未确认此会话（HTTP {response.status_code}）。请回到 Pixiv 主页后再验证。")
-    try:
-        payload = response.json()
-    except ValueError:
-        raise ValueError("Pixiv 返回了网页而非账号状态。请在登录页处理站点提示后再验证。") from None
-    if not isinstance(payload, dict) or payload.get("error") is not False or not isinstance(payload.get("body"), dict):
-        raise ValueError("Pixiv 未确认此会话。请在登录页确认账号已登录后再验证。")
-    return json.dumps({"cookie": cookie, "uid": uid})
+        account = pixiv_body(web_pixiv_response(PIXIV + "/ajax/user/extra", account_result))
+        if not account:
+            raise ValueError("Pixiv 未确认账号登录。")
+        works = pixiv_body(web_pixiv_response(PIXIV + f"/ajax/user/{uid}/profile/all", works_result))
+    except SitePause as error:
+        raise ValueError(str(error)) from None
+    if not all(isinstance(works.get(kind), (dict, list)) for kind in ("illusts", "manga", "novels")):
+        raise ValueError("Pixiv 未返回可用于后台订阅的作品列表。")
+
+
+def pixiv_browser_get(browser):
+    def read(url, params=None):
+        if params:
+            url += "?" + urlencode(params)
+        return web_pixiv_response(url, browser.get(url))
+    return read
 
 
 def website_get(url, cookie, user_agent=""):

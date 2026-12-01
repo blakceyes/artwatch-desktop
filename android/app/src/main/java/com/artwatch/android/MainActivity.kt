@@ -159,7 +159,15 @@ class MainActivity : ComponentActivity() {
         detailsError = ""
         lifecycleScope.launch {
             try {
-                val result = withContext(Dispatchers.IO) { WatchRuntime.detail(applicationContext, work) }
+                val uid = withContext(Dispatchers.IO) {
+                    if (work.site == WatchRuntime.PIXIV) WatchRuntime.browserUid(applicationContext) else ""
+                }
+                val browser = if (uid.isEmpty()) null else PixivWebSession(applicationContext, uid)
+                val result = try {
+                    withContext(Dispatchers.IO) { WatchRuntime.detail(applicationContext, work, browser, uid) }
+                } finally {
+                    browser?.close()
+                }
                 if (selectedWork == work) details = result
             } catch (cancelled: CancellationException) {
                 throw cancelled

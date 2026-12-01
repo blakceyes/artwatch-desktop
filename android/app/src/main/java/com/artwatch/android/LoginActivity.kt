@@ -18,16 +18,10 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
-import org.json.JSONObject
 import java.security.MessageDigest
 import java.security.SecureRandom
-import java.util.UUID
-import kotlin.coroutines.resume
 
 class LoginActivity : ComponentActivity() {
     private lateinit var web: WebView
@@ -170,10 +164,9 @@ class LoginActivity : ComponentActivity() {
 
     private fun verifyPixiv(automatic: Boolean) {
         if (verifying || isFinishing || isDestroyed) return
-        val header = cookies.getCookie(PIXIV_HOME + "ajax/user/extra").orEmpty()
-        val session = header.split(';').asSequence().map(String::trim)
-            .firstOrNull { it.startsWith("PHPSESSID=") }.orEmpty().substringAfter('=')
-        if (!pixivSession.matches(session)) {
+        val session = pixivSessionToken()
+        val uid = pixivAccountId(session)
+        if (uid.isEmpty()) {
             if (!automatic) status.setText(R.string.pixiv_session_pending)
             return
         }
@@ -184,71 +177,26 @@ class LoginActivity : ComponentActivity() {
         verify.isEnabled = false
         status.text = "正在验证后台访问…"
         lifecycleScope.launch {
+            val browser = PixivWebSession(applicationContext, uid)
             try {
-                val blocked = withContext(Dispatchers.IO) { WatchRuntime.saveWebPixiv(this@LoginActivity, header) }
-                if (blocked == null) {
-                    WatchJobs.run(applicationContext)
-                    setResult(RESULT_OK)
-                    finish()
-                } else if (confirmPixivInPage()) {
-                    withContext(Dispatchers.IO) { WatchRuntime.noteWebOnlyPixiv(applicationContext) }
-                    setResult(RESULT_OK)
-                    status.text = getString(R.string.pixiv_web_only, blocked)
-                } else {
-                    status.text = getString(R.string.pixiv_background_refused, blocked)
+                val account = browser.read(PIXIV_ACCOUNT_URL)
+                val worksUrl = "$PIXIV_ORIGIN/ajax/user/$uid/profile/all"
+                val works = if (account.optInt("status") == 200) browser.read(worksUrl) else account
+                withContext(Dispatchers.IO) {
+                    WatchRuntime.saveWebPixiv(applicationContext, uid, account.toString(), works.toString())
                 }
+                WatchJobs.run(applicationContext)
+                setResult(RESULT_OK)
+                finish()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 status.text = watchError(error)
             } finally {
+                browser.close()
                 verifying = false
                 verify.isEnabled = true
             }
-        }
-    }
-
-    private suspend fun confirmPixivInPage(): Boolean {
-        val current = web.url?.let(Uri::parse) ?: return false
-        if (!allowed(current) || current.host != "www.pixiv.net") return false
-        val key = JSONObject.quote("artwatch_" + UUID.randomUUID().toString())
-        val started = evaluatePixivPage("""
-            (() => {
-                if (location.origin !== 'https://www.pixiv.net') return false;
-                fetch('/ajax/user/extra', {
-                    credentials: 'same-origin',
-                    redirect: 'error',
-                    headers: {Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest'}
-                }).then(async response => {
-                    if (!response.ok) return false;
-                    const data = await response.json();
-                    return data?.error === false && data.body != null &&
-                        typeof data.body === 'object' && !Array.isArray(data.body);
-                }).catch(() => false).then(valid => { window[$key] = valid; });
-                return true;
-            })()
-        """.trimIndent())
-        if (started != "true") return false
-        return withTimeoutOrNull(12_000) {
-            var result = "null"
-            while (result == "null" && web.url?.let(Uri::parse)?.host == "www.pixiv.net") {
-                result = evaluatePixivPage("""
-                    (() => {
-                        if (location.origin !== 'https://www.pixiv.net') return false;
-                        const result = window[$key];
-                        delete window[$key];
-                        return result;
-                    })()
-                """.trimIndent())
-                if (result == "null") delay(250)
-            }
-            result == "true"
-        } ?: false
-    }
-
-    private suspend fun evaluatePixivPage(script: String): String = suspendCancellableCoroutine { continuation ->
-        web.evaluateJavascript(script) { result ->
-            if (continuation.isActive) continuation.resume(result ?: "null")
         }
     }
 
@@ -290,10 +238,9 @@ class LoginActivity : ComponentActivity() {
     private companion object {
         const val PUBLIC = "https://e-hentai.org"
         const val RESTRICTED = "https://exhentai.org"
-        const val PIXIV_HOME = "https://www.pixiv.net/"
+        const val PIXIV_HOME = "$PIXIV_ORIGIN/"
         const val b64Flags = Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP
         val pixivHosts = setOf("pixiv.net", "www.pixiv.net", "accounts.pixiv.net", "app-api.pixiv.net")
-        val pixivSession = Regex("[0-9]*[1-9][0-9]*_.+")
         val galleryHosts = setOf("e-hentai.org", "forums.e-hentai.org", "exhentai.org")
     }
 }
