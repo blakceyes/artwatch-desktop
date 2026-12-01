@@ -30,6 +30,7 @@ class LoginActivity : ComponentActivity() {
     private lateinit var mode: String
     private var verifier = ""
     private var verifying = false
+    private var lastPixivSession = ""
     private val cookies get() = CookieManager.getInstance()
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -50,7 +51,11 @@ class LoginActivity : ComponentActivity() {
             }
         }
         status = TextView(this).apply {
-            text = if (mode == WatchRuntime.OAUTH) "完成 Pixiv 登录后会自动返回" else "请在站点登录，完成后点验证"
+            text = when (mode) {
+                WatchRuntime.OAUTH -> "完成 Pixiv 登录后会自动返回"
+                WatchRuntime.PIXIV -> "请在此窗口登录。返回 Pixiv 主站后会自动验证。"
+                else -> "请在站点登录，完成后点验证"
+            }
             setPadding(24, 12, 24, 12)
         }
         layout.addView(status)
@@ -59,6 +64,12 @@ class LoginActivity : ComponentActivity() {
         controls.addView(back)
         verify = Button(this).apply { text = "验证并保存"; setOnClickListener { verifyWebsite() } }
         if (mode != WatchRuntime.OAUTH) controls.addView(verify)
+        if (mode == WatchRuntime.PIXIV) {
+            controls.addView(Button(this).apply {
+                setText(R.string.pixiv_home)
+                setOnClickListener { web.loadUrl(PIXIV_HOME) }
+            })
+        }
         if (mode == WatchRuntime.PUBLIC) {
             val restricted = Button(this).apply { text = "打开里站"; setOnClickListener { openRestricted() } }
             controls.addView(restricted)
@@ -70,6 +81,14 @@ class LoginActivity : ComponentActivity() {
             settings.allowFileAccess = false
             settings.allowContentAccess = false
             webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView, url: String) {
+                    if (mode != WatchRuntime.PIXIV) return
+                    val page = Uri.parse(url)
+                    if (view.url == url && allowed(page) && page.host == "www.pixiv.net") {
+                        verifyPixiv(automatic = true)
+                    }
+                }
+
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                     val uri = request.url
                     if (!request.isForMainFrame) return uri.scheme != "https"
@@ -133,15 +152,29 @@ class LoginActivity : ComponentActivity() {
     }
 
     private fun verifyWebsite() {
-        cookies.flush()
         if (mode == WatchRuntime.PIXIV) {
-            val header = cookies.getCookie("https://www.pixiv.net/").orEmpty()
-            validate(mode) { WatchRuntime.saveWebPixiv(this, header); "" }
+            verifyPixiv(automatic = false)
         } else {
+            cookies.flush()
             val public = cookies.getCookie(PUBLIC).orEmpty()
             val restricted = cookies.getCookie(RESTRICTED).orEmpty()
             validate(mode) { WatchRuntime.saveGallery(this, public, restricted, true) }
         }
+    }
+
+    private fun verifyPixiv(automatic: Boolean) {
+        if (verifying || isFinishing || isDestroyed) return
+        val header = cookies.getCookie(PIXIV_HOME + "ajax/user/extra").orEmpty()
+        val session = header.split(';').asSequence().map(String::trim)
+            .firstOrNull { it.startsWith("PHPSESSID=") }.orEmpty().substringAfter('=')
+        if (!pixivSession.matches(session)) {
+            if (!automatic) status.setText(R.string.pixiv_session_pending)
+            return
+        }
+        if (automatic && session == lastPixivSession) return
+        lastPixivSession = session
+        cookies.flush()
+        validate(mode) { WatchRuntime.saveWebPixiv(this, header); "" }
     }
 
     private fun validate(site: String, check: () -> String) {
@@ -182,8 +215,10 @@ class LoginActivity : ComponentActivity() {
     private companion object {
         const val PUBLIC = "https://e-hentai.org"
         const val RESTRICTED = "https://exhentai.org"
+        const val PIXIV_HOME = "https://www.pixiv.net/"
         const val b64Flags = Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP
-        val pixivHosts = setOf("www.pixiv.net", "accounts.pixiv.net", "app-api.pixiv.net")
+        val pixivHosts = setOf("pixiv.net", "www.pixiv.net", "accounts.pixiv.net", "app-api.pixiv.net")
+        val pixivSession = Regex("[0-9]*[1-9][0-9]*_.+")
         val galleryHosts = setOf("e-hentai.org", "forums.e-hentai.org", "exhentai.org")
     }
 }

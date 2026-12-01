@@ -50,7 +50,9 @@ internal fun watchError(error: Exception): String {
     val message = error.message.orEmpty()
     if (error is PyException) {
         val detail = message.substringAfter("ValueError: ", "")
-        if (detail.isNotBlank() && detail.first() in '\u4e00'..'\u9fff') return detail.lineSequence().first()
+        if (detail.firstOrNull()?.let { it in '\u4e00'..'\u9fff' } == true || detail.startsWith("Pixiv ")) {
+            return detail.lineSequence().first()
+        }
     }
     return "操作失败，请检查网络或重试"
 }
@@ -107,6 +109,7 @@ internal object WatchRuntime {
     const val PUBLIC = "E-Hentai"
     const val RESTRICTED = "ExHentai"
     const val OAUTH = "PixivOAuth"
+    private const val PIXIV_UID = "PixivWebUid"
     private const val RESTRICTED_STATUS = "restricted-status"
     val oauthConfigured get() = BuildConfig.PIXIV_CLIENT_ID.isNotBlank() && BuildConfig.PIXIV_CLIENT_SECRET.isNotBlank()
 
@@ -189,9 +192,17 @@ internal object WatchRuntime {
 
     @Synchronized fun saveWebPixiv(context: Context, header: String) {
         syncSystemProxy(context)
-        val verified = accounts(context, "verify_pixiv", header).toString()
-        CredentialVault(context).save(PIXIV to verified, OAUTH to "")
-        mobile(context, "session_changed", PIXIV, true)
+        val verified = JSONObject(accounts(context, "verify_pixiv", header).toString())
+        val uid = verified.getString("uid")
+        val vault = CredentialVault(context)
+        val oldUid = vault.get(PIXIV_UID).ifBlank {
+            vault.get(PIXIV).split(';').map(String::trim)
+                .firstOrNull { it.startsWith("PHPSESSID=") }.orEmpty()
+                .substringAfter('=').substringBefore('_')
+        }
+        val changed = uid != oldUid || vault.get(OAUTH).isNotEmpty()
+        vault.save(PIXIV to verified.getString("cookie"), PIXIV_UID to uid, OAUTH to "")
+        mobile(context, "session_changed", PIXIV, changed)
     }
 
     @Synchronized fun saveGallery(context: Context, public: String, restricted: String, checkRestricted: Boolean): String {
@@ -214,7 +225,7 @@ internal object WatchRuntime {
     @Synchronized fun clear(context: Context, site: String) {
         val vault = CredentialVault(context)
         if (site == PIXIV) {
-            vault.save(PIXIV to "", OAUTH to "")
+            vault.save(PIXIV to "", PIXIV_UID to "", OAUTH to "")
             mobile(context, "session_changed", PIXIV, true)
         } else {
             vault.save(PUBLIC to "", RESTRICTED to "", RESTRICTED_STATUS to "")
@@ -233,7 +244,7 @@ internal object WatchRuntime {
     @Synchronized fun exchange(context: Context, code: String, verifier: String) {
         syncSystemProxy(context)
         val response = tokenResponse(context, code, verifier)
-        CredentialVault(context).save(OAUTH to response.toString(), PIXIV to "")
+        CredentialVault(context).save(OAUTH to response.toString(), PIXIV to "", PIXIV_UID to "")
         mobile(context, "session_changed", PIXIV, true)
     }
 

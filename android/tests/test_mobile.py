@@ -5,6 +5,8 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+import requests
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app" / "src" / "main" / "python"))
 
 import mobile
@@ -58,6 +60,33 @@ class AndroidCheck(TestCase):
 
 
 class AndroidLogin(TestCase):
+    @patch("mobile_accounts.requests.get")
+    def test_pixiv_verification_uses_web_session_headers_and_discards_unrelated_cookies(self, get):
+        get.return_value.status_code = 200
+        get.return_value.headers = {}
+        get.return_value.is_redirect = False
+        get.return_value.json.return_value = {"error": False, "body": {"following": 0}}
+        result = json.loads(mobile_accounts.verify_pixiv(
+            "unrelated=odd value; PHPSESSID=42_example; p_ab_id=1"
+        ))
+        self.assertEqual(result, {"uid": "42", "cookie": "PHPSESSID=42_example; p_ab_id=1"})
+        self.assertEqual(get.call_args.kwargs["headers"]["Referer"], mobile_accounts.PIXIV + "/")
+        self.assertEqual(get.call_args.kwargs["headers"]["X-Requested-With"], "XMLHttpRequest")
+
+    @patch("mobile_accounts.requests.get")
+    def test_pixiv_does_not_accept_a_guest_cookie(self, get):
+        with self.assertRaisesRegex(ValueError, "尚未收到 Pixiv 登录状态"):
+            mobile_accounts.verify_pixiv("PHPSESSID=0_example")
+        get.assert_not_called()
+
+    @patch("mobile_accounts.requests.get")
+    def test_pixiv_reports_background_rejection_after_web_session_arrives(self, get):
+        response = requests.Response()
+        response.status_code = 403
+        get.return_value = response
+        with self.assertRaisesRegex(ValueError, "已收到 Pixiv 登录状态，但 Pixiv 拒绝了后台验证"):
+            mobile_accounts.verify_pixiv("PHPSESSID=42_example")
+
     @patch("mobile_accounts.website_get")
     def test_gallery_login_verifies_each_site_and_drops_stale_restricted_identity(self, get):
         get.return_value.content = b"Image Limits"

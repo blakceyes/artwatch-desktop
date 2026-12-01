@@ -11,6 +11,12 @@ from bs4 import BeautifulSoup
 
 
 GALLERY_PROFILE_PREFIX = "artwatch-profile:"
+PIXIV_BASE = "https://www.pixiv.net"
+
+
+def pixiv_session_headers(cookie):
+    return {"Cookie": cookie, "Referer": PIXIV_BASE + "/", "Accept": "application/json",
+            "X-Requested-With": "XMLHttpRequest"}
 
 
 class SitePause(Exception):
@@ -117,7 +123,7 @@ def work_details(row):
 
 
 def detail_request(site, work, url, proxy, cookie):
-    headers={"Cookie":cookie} if cookie else {}
+    headers = pixiv_session_headers(cookie) if site == "Pixiv" and cookie else ({"Cookie": cookie} if cookie else {})
     opts=dict(headers=headers,proxies={"https":proxy} if proxy else None,timeout=(6,15),allow_redirects=False)
     if site=="Pixiv":
         ident=work.removeprefix("n:")
@@ -186,7 +192,7 @@ def fetch(site, kind, query, proxy, stream, cursor, cookie):
     params = {}
     rating = None
     if site == "Pixiv":
-        base = "https://www.pixiv.net"
+        base = PIXIV_BASE
         if kind == "作者":
             url = f"{base}/ajax/user/{query}/profile/all"
         else:
@@ -206,7 +212,10 @@ def fetch(site, kind, query, proxy, stream, cursor, cookie):
             params["next"] = cursor
     headers = {"Referer": base + "/", "User-Agent": "ArtWatch/0.2 (personal update notifier)"}
     if cookie:
-        headers["Cookie"] = cookie
+        if site == "Pixiv":
+            headers = pixiv_session_headers(cookie)
+        else:
+            headers["Cookie"] = cookie
     if site!="Pixiv" and cookie.startswith(GALLERY_PROFILE_PREFIX):
         import gallery_session
         response=gallery_session.read_page(cookie,site,url,proxy,params)

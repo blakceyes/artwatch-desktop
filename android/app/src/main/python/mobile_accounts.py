@@ -8,10 +8,9 @@ from urllib.parse import parse_qs, urlsplit
 import requests
 from bs4 import BeautifulSoup
 
-from sources import Page, SitePause, gallery_page, pixiv_body, required_rating, retry_delay, work_details
+from sources import PIXIV_BASE as PIXIV, Page, SitePause, gallery_page, pixiv_session_headers, required_rating, retry_delay, work_details
 
 
-PIXIV = "https://www.pixiv.net"
 APP_API = "https://app-api.pixiv.net"
 TOKEN_URL = "https://oauth.secure.pixiv.net/auth/token"
 PUBLIC = "https://e-hentai.org"
@@ -39,14 +38,35 @@ def cookie_header(fields):
 
 
 def verify_pixiv(header):
-    fields = cookie_fields(header, PIXIV_COOKIES)
-    uid = fields.get("PHPSESSID", "").split("_", 1)[0]
-    if not uid.isdecimal() or int(uid) == 0:
-        raise ValueError("请先完成 Pixiv 登录")
+    # Ignore unrelated browser cookies before parsing the account cookies.
+    selected = "; ".join(part.strip() for part in header.split(";")
+                         if part.partition("=")[0].strip() in PIXIV_COOKIES)
+    fields = cookie_fields(selected, PIXIV_COOKIES)
+    uid, _, session = fields.get("PHPSESSID", "").partition("_")
+    if not uid.isdecimal() or int(uid) == 0 or not session:
+        raise ValueError("尚未收到 Pixiv 登录状态。请在此窗口完成登录，等网页返回 Pixiv 后再验证。")
     cookie = cookie_header(fields)
-    response = website_get(PIXIV + "/ajax/user/extra", cookie)
-    pixiv_body(response)
-    return cookie
+    try:
+        response = requests.get(
+            PIXIV + "/ajax/user/extra",
+            headers=pixiv_session_headers(cookie),
+            allow_redirects=False, timeout=(8, 16),
+        )
+    except requests.RequestException:
+        raise ValueError("已收到 Pixiv 登录状态，但后台无法连接 Pixiv。请检查网络或系统代理后重试。") from None
+    if response.status_code == 403 or response.headers.get("cf-mitigated", "").lower() == "challenge":
+        raise ValueError("已收到 Pixiv 登录状态，但 Pixiv 拒绝了后台验证。")
+    if response.is_redirect or response.status_code == 401:
+        raise ValueError("Pixiv 未接受这次登录会话。请在登录页刷新后再验证。")
+    if not response.ok:
+        raise ValueError(f"Pixiv 未确认此会话（HTTP {response.status_code}）。请回到 Pixiv 主页后再验证。")
+    try:
+        payload = response.json()
+    except ValueError:
+        raise ValueError("Pixiv 返回了网页而非账号状态。请在登录页处理站点提示后再验证。") from None
+    if not isinstance(payload, dict) or payload.get("error") is not False or not isinstance(payload.get("body"), dict):
+        raise ValueError("Pixiv 未确认此会话。请在登录页确认账号已登录后再验证。")
+    return json.dumps({"cookie": cookie, "uid": uid})
 
 
 def website_get(url, cookie, user_agent=""):
