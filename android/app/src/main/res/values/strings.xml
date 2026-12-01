@@ -2,5 +2,9 @@
     <string name="pixiv_home">打开 Pixiv 主页</string>
     <string name="pixiv_session_pending">尚未收到 Pixiv 登录状态。登录完成后可点「打开 Pixiv 主页」继续验证。</string>
     <string name="gallery_login_needed">请先登录 E-Hentai</string>
-    <string name="gallery_login_result">表站已保存 · 里站 %1$s</string>
+    <string name="gallery_login_hint">请在 E-Hentai 论坛登录，完成后会自动验证。</string>
+    <string name="gallery_check_public">正在验证 E-Hentai 个人页…</string>
+    <string name="gallery_opening_restricted">E-Hentai 已保存 · 正在打开 ExHentai…</string>
+    <string name="gallery_check_restricted">E-Hentai 已保存 · 正在验证 ExHentai 后台访问…</string>
+    <string name="gallery_login_result">E-Hentai 已保存 · ExHentai：%1$s</string>
 </resources>

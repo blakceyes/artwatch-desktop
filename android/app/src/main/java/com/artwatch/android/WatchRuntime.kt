@@ -205,20 +205,32 @@ internal object WatchRuntime {
 
     @Synchronized fun browserUid(context: Context) = CredentialVault(context).get(PIXIV_BROWSER_UID)
 
-    @Synchronized fun saveGallery(context: Context, public: String, restricted: String, checkRestricted: Boolean): String {
+    @Synchronized fun savePublicGallery(context: Context, header: String): String {
         syncSystemProxy(context)
         val vault = CredentialVault(context)
-        val publicHeader = public.ifBlank { vault.get(PUBLIC) }
-        val activeRestricted = restricted.ifBlank { vault.get(RESTRICTED) }
-        val result = JSONObject(accounts(context, "verify_gallery", publicHeader, activeRestricted, checkRestricted).toString())
-        val checkedPublic = result.getString(PUBLIC)
-        val checkedRestricted = result.getString(RESTRICTED)
-        val status = result.getString("restricted_status")
-        val publicChanged = vault.get(PUBLIC) != checkedPublic
-        val restrictedChanged = vault.get(RESTRICTED) != checkedRestricted
-        vault.save(PUBLIC to checkedPublic, RESTRICTED to checkedRestricted, RESTRICTED_STATUS to status)
-        mobile(context, "session_changed", PUBLIC, publicChanged)
-        mobile(context, "session_changed", RESTRICTED, restrictedChanged)
+        val verified = accounts(context, "verify_gallery_public", header).toString()
+        val previous = vault.get(PUBLIC)
+        val accountChanged = galleryCookie(previous, "ipb_member_id") != galleryCookie(verified, "ipb_member_id")
+        val identityChanged = accountChanged || galleryCookie(previous, "ipb_pass_hash") != galleryCookie(verified, "ipb_pass_hash")
+        if (identityChanged) {
+            vault.save(PUBLIC to verified, RESTRICTED to "", RESTRICTED_STATUS to "")
+            if (accountChanged) mobile(context, "session_changed", RESTRICTED, true)
+        } else {
+            vault.save(PUBLIC to verified)
+        }
+        mobile(context, "session_changed", PUBLIC, accountChanged)
+        return verified
+    }
+
+    @Synchronized fun saveRestrictedGallery(context: Context, public: String, header: String): String {
+        syncSystemProxy(context)
+        val vault = CredentialVault(context)
+        if (vault.get(PUBLIC) != public) return "表站会话已变更，请重试"
+        val result = JSONObject(accounts(context, "verify_gallery_restricted", public, header).toString())
+        val status = result.getString("status")
+        val verified = result.getString(RESTRICTED)
+        vault.save(RESTRICTED to verified, RESTRICTED_STATUS to status)
+        if (verified.isNotEmpty()) mobile(context, "session_changed", RESTRICTED, false)
         return status
     }
 

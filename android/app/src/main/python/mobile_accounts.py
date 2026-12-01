@@ -76,33 +76,43 @@ def pixiv_browser_get(browser):
     return read
 
 
-def website_get(url, cookie, user_agent=""):
-    headers = {"Cookie": cookie, "Referer": url}
-    if user_agent:
-        headers["User-Agent"] = user_agent
+def website_get(url, cookie):
+    base = PUBLIC if url.startswith(PUBLIC + "/") else RESTRICTED
+    headers = {"Cookie": cookie, "Referer": base + "/", "User-Agent": "ArtWatch/0.2 (personal update notifier)"}
     response = requests.get(url, headers=headers,
                             allow_redirects=False, timeout=(8, 16))
-    if response.is_redirect or response.status_code in (401, 403) or response.headers.get("cf-mitigated") == "challenge":
-        raise ValueError("站点要求重新登录或浏览器验证")
+    if response.headers.get("cf-mitigated", "").lower() == "challenge":
+        raise ValueError("站点要求浏览器验证，请在登录窗口处理后重试")
+    if response.is_redirect or response.status_code == 401:
+        raise ValueError("站点要求重新登录")
     if not response.ok:
         raise ValueError(f"站点返回 HTTP {response.status_code}")
     return response
 
 
-def verify_gallery(public_header, restricted_header, check_restricted):
+def verify_gallery_public(public_header):
     public = cookie_fields(public_header, PUBLIC_COOKIES)
-    if not IDENTITY.issubset(public):
+    if not IDENTITY.issubset(public) or not public["ipb_member_id"].isdecimal():
         raise ValueError("请先完成画廊账号登录")
-    response = website_get(PUBLIC + "/home.php", cookie_header(public))
+    try:
+        response = website_get(PUBLIC + "/home.php", cookie_header(public))
+    except requests.RequestException:
+        raise ValueError("无法连接 E-Hentai，请检查网络或系统代理") from None
     doc = BeautifulSoup(response.content, "html.parser")
     text = doc.get_text(" ", strip=True).casefold()
     if doc.select_one('input[type="password"]') or not any(
         marker in text for marker in ("image limit", "image points", "reset cost", "reset limit")
     ):
         raise ValueError("尚未确认 E-Hentai 个人页")
-    result = {"E-Hentai": cookie_header(public), "ExHentai": "", "restricted_status": "未验证"}
-    if not check_restricted:
-        return json.dumps(result)
+    public.update({c.name: c.value for c in response.cookies if c.name in PUBLIC_COOKIES - IDENTITY and c.value})
+    return cookie_header(public)
+
+
+def verify_gallery_restricted(public_header, restricted_header):
+    public = cookie_fields(public_header, PUBLIC_COOKIES)
+    if not IDENTITY.issubset(public):
+        raise ValueError("请先验证 E-Hentai 登录")
+    result = {"ExHentai": "", "status": "未验证"}
     restricted = cookie_fields(restricted_header, RESTRICTED_COOKIES)
     if any(restricted.get(name) != public[name] for name in IDENTITY):
         restricted = {name: public[name] for name in IDENTITY}
@@ -110,14 +120,17 @@ def verify_gallery(public_header, restricted_header, check_restricted):
         response = website_get(RESTRICTED + "/", cookie_header(restricted))
         if not response.content.strip() or response.headers.get("Content-Type", "").startswith("image/"):
             raise ValueError("里站返回空白页或图片")
+        page = BeautifulSoup(response.content, "html.parser")
+        if page.select_one('input[type="password"]'):
+            raise ValueError("站点要求重新登录")
         gallery_page(response.content, RESTRICTED)
         restricted.update({cookie.name: cookie.value for cookie in response.cookies
-                           if cookie.name in RESTRICTED_COOKIES and cookie.value})
+                           if cookie.name in RESTRICTED_COOKIES - IDENTITY and cookie.value})
     except (ValueError, SitePause, requests.RequestException) as error:
-        result["restricted_status"] = str(error) if type(error) is ValueError else "里站网络请求失败或暂受限制"
+        result["status"] = str(error) if type(error) is ValueError else "网络请求失败或暂受限制"
     else:
         result["ExHentai"] = cookie_header(restricted)
-        result["restricted_status"] = "已验证"
+        result["status"] = "已验证"
     return json.dumps(result)
 
 

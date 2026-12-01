@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -76,15 +77,26 @@ class AndroidLogin(TestCase):
     @patch("mobile_accounts.website_get")
     def test_gallery_login_verifies_each_site_and_drops_stale_restricted_identity(self, get):
         get.return_value.content = b"Image Limits"
+        get.return_value.cookies = []
         get.side_effect = [get.return_value, ValueError("里站返回空白页")]
-        result = json.loads(mobile_accounts.verify_gallery(
-            "ipb_member_id=8; ipb_pass_hash=test; ignored=1",
-            "ipb_member_id=9; ipb_pass_hash=old; igneous=stale",
-            True,
+        public = mobile_accounts.verify_gallery_public("ipb_member_id=8; ipb_pass_hash=test; ignored=1")
+        self.assertEqual(public, "ipb_member_id=8; ipb_pass_hash=test")
+        get.assert_called_once_with(mobile_accounts.PUBLIC + "/home.php", public)
+        result = json.loads(mobile_accounts.verify_gallery_restricted(
+            public, "ipb_member_id=9; ipb_pass_hash=old; igneous=stale"
         ))
-        self.assertEqual(result["E-Hentai"], "ipb_member_id=8; ipb_pass_hash=test")
         self.assertEqual(result["ExHentai"], "")
-        self.assertEqual(get.call_args.args, (mobile_accounts.RESTRICTED + "/", result["E-Hentai"]))
+        self.assertEqual(result["status"], "里站返回空白页")
+        self.assertEqual(get.call_args.args, (mobile_accounts.RESTRICTED + "/", public))
+
+    @patch("mobile_accounts.website_get")
+    def test_restricted_gallery_keeps_site_issued_session_after_verifying_a_list(self, get):
+        get.return_value.content = b'<a href="/g/42/abc/"><div class="glink">Work</div></a>'
+        get.return_value.headers = {"Content-Type": "text/html"}
+        get.return_value.cookies = [SimpleNamespace(name="igneous", value="new")]
+        public = "ipb_member_id=8; ipb_pass_hash=test"
+        result = json.loads(mobile_accounts.verify_gallery_restricted(public, ""))
+        self.assertEqual(result, {"ExHentai": "igneous=new; " + public, "status": "已验证"})
 
     @patch("mobile_accounts.app_get")
     def test_pixiv_oauth_list_uses_endpoint_cursor_and_normalizes_novel_id(self, get):

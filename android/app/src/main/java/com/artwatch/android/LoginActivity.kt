@@ -18,10 +18,16 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.security.MessageDigest
 import java.security.SecureRandom
+
+internal fun galleryCookie(header: String, name: String): String =
+    header.split(';').asSequence().map(String::trim)
+        .firstOrNull { it.substringBefore('=') == name }.orEmpty().substringAfter('=', "")
 
 class LoginActivity : ComponentActivity() {
     private lateinit var web: WebView
@@ -31,6 +37,10 @@ class LoginActivity : ComponentActivity() {
     private var verifier = ""
     private var verifying = false
     private var lastPixivSession = ""
+    private var galleryPublic = ""
+    private var lastGalleryIdentity: List<String>? = null
+    private var awaitingRestricted = false
+    private var restrictedTimeout: Job? = null
     private val cookies get() = CookieManager.getInstance()
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -54,7 +64,7 @@ class LoginActivity : ComponentActivity() {
             text = when (mode) {
                 WatchRuntime.OAUTH -> "完成 Pixiv 登录后会自动返回"
                 WatchRuntime.PIXIV -> "请在此窗口登录。返回 Pixiv 主站后会自动验证。"
-                else -> "请在站点登录，完成后点验证"
+                else -> getString(R.string.gallery_login_hint)
             }
             setPadding(24, 12, 24, 12)
         }
@@ -82,10 +92,14 @@ class LoginActivity : ComponentActivity() {
             settings.allowContentAccess = false
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView, url: String) {
-                    if (mode != WatchRuntime.PIXIV) return
                     val page = Uri.parse(url)
-                    if (view.url == url && allowed(page) && page.host == "www.pixiv.net") {
-                        verifyPixiv(automatic = true)
+                    if (view.url != url || !allowed(page)) return
+                    when (mode) {
+                        WatchRuntime.PIXIV -> if (page.host == "www.pixiv.net") verifyPixiv(automatic = true)
+                        WatchRuntime.PUBLIC -> when {
+                            awaitingRestricted && page.host == "exhentai.org" -> verifyRestricted()
+                            !awaitingRestricted && page.host != "exhentai.org" -> verifyPublic(automatic = true)
+                        }
                     }
                 }
 
@@ -112,7 +126,7 @@ class LoginActivity : ComponentActivity() {
         web.loadUrl(when (mode) {
             WatchRuntime.PIXIV -> "https://accounts.pixiv.net/login?return_to=https%3A%2F%2Fwww.pixiv.net%2F"
             WatchRuntime.OAUTH -> oauthUrl()
-            else -> "$PUBLIC/home.php"
+            else -> FORUM_LOGIN
         })
     }
 
@@ -131,22 +145,102 @@ class LoginActivity : ComponentActivity() {
             .appendQueryParameter("client", "pixiv-android").build().toString()
     }
 
-    private fun openRestricted() {
-        val header = cookies.getCookie(PUBLIC).orEmpty()
-        val fields = header.split(';').map(String::trim).associate { it.substringBefore('=') to it.substringAfter('=', "") }
-        val pair = listOf("ipb_member_id", "ipb_pass_hash").map { name -> name to fields[name].orEmpty() }
-        if (pair.any { (_, value) -> value.isBlank() }) {
-            status.setText(R.string.gallery_login_needed)
+    private fun galleryIdentity(header: String): List<String>? {
+        val member = galleryCookie(header, MEMBER)
+        val hash = galleryCookie(header, HASH)
+        if (!member.matches(Regex("[0-9]+")) || !hash.matches(Regex("[A-Za-z0-9_.~%+-]+"))) return null
+        return listOf(member, hash)
+    }
+
+    private fun verifyPublic(automatic: Boolean) {
+        if (verifying || awaitingRestricted || isFinishing || isDestroyed) return
+        val header = sequenceOf(PUBLIC, FORUM_LOGIN)
+            .map { cookies.getCookie(it).orEmpty() }
+            .firstOrNull { galleryIdentity(it) != null }
+        if (header == null) {
+            if (!automatic) status.setText(R.string.gallery_login_needed)
             return
         }
-        val old = cookies.getCookie(RESTRICTED).orEmpty()
-        if (pair.any { (name, value) -> old.split(';').none { it.trim() == "$name=$value" } }) {
-            cookies.setCookie(RESTRICTED, "igneous=; Max-Age=0; Path=/; Secure")
+        val identity = galleryIdentity(header)
+        if (automatic && identity == lastGalleryIdentity) return
+        lastGalleryIdentity = identity
+        verifying = true
+        verify.isEnabled = false
+        status.setText(R.string.gallery_check_public)
+        cookies.flush()
+        lifecycleScope.launch {
+            try {
+                galleryPublic = withContext(Dispatchers.IO) {
+                    WatchRuntime.savePublicGallery(applicationContext, header)
+                }
+                setResult(RESULT_OK)
+                WatchJobs.run(applicationContext)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                status.text = watchError(error)
+                return@launch
+            } finally {
+                verifying = false
+                verify.isEnabled = true
+            }
+            openRestricted()
         }
-        val (member, hash) = pair
-        cookies.setCookie(RESTRICTED, "${member.first}=${member.second}; Path=/; Secure; HttpOnly") {
-            cookies.setCookie(RESTRICTED, "${hash.first}=${hash.second}; Path=/; Secure; HttpOnly") {
-                if (!isFinishing && !isDestroyed) web.loadUrl("$RESTRICTED/")
+    }
+
+    private fun openRestricted() {
+        if (verifying || awaitingRestricted) return
+        val identity = galleryIdentity(galleryPublic)
+        if (identity == null) {
+            verifyPublic(automatic = false)
+            return
+        }
+        if (galleryIdentity(cookies.getCookie(RESTRICTED).orEmpty()) != identity) {
+            cookies.setCookie(RESTRICTED, "igneous=; Max-Age=0; Path=/; Secure")
+            cookies.setCookie(RESTRICTED, "igneous=; Max-Age=0; Domain=exhentai.org; Path=/; Secure")
+        }
+        verify.isEnabled = false
+        awaitingRestricted = true
+        status.setText(R.string.gallery_opening_restricted)
+        restrictedTimeout = lifecycleScope.launch {
+            delay(20_000)
+            verifyRestricted()
+        }
+        cookies.setCookie(RESTRICTED, "$MEMBER=${identity[0]}; Path=/; Secure; HttpOnly") {
+            cookies.setCookie(RESTRICTED, "$HASH=${identity[1]}; Path=/; Secure; HttpOnly") {
+                if (!isFinishing && !isDestroyed && awaitingRestricted) web.loadUrl("$RESTRICTED/")
+            }
+        }
+    }
+
+    private fun verifyRestricted() {
+        if (verifying || galleryPublic.isEmpty() || isFinishing || isDestroyed) return
+        awaitingRestricted = false
+        restrictedTimeout?.cancel()
+        restrictedTimeout = null
+        val header = cookies.getCookie(RESTRICTED).orEmpty()
+        verifying = true
+        verify.isEnabled = false
+        status.setText(R.string.gallery_check_restricted)
+        lifecycleScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    WatchRuntime.saveRestrictedGallery(applicationContext, galleryPublic, header)
+                }
+                if (result == "已验证") {
+                    WatchJobs.run(applicationContext)
+                    setResult(RESULT_OK)
+                    finish()
+                } else {
+                    status.text = getString(R.string.gallery_login_result, result)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                status.text = getString(R.string.gallery_login_result, watchError(error))
+            } finally {
+                verifying = false
+                verify.isEnabled = true
             }
         }
     }
@@ -154,11 +248,10 @@ class LoginActivity : ComponentActivity() {
     private fun verifyWebsite() {
         if (mode == WatchRuntime.PIXIV) {
             verifyPixiv(automatic = false)
+        } else if (galleryPublic.isEmpty()) {
+            verifyPublic(automatic = false)
         } else {
-            cookies.flush()
-            val public = cookies.getCookie(PUBLIC).orEmpty()
-            val restricted = cookies.getCookie(RESTRICTED).orEmpty()
-            validate(mode) { WatchRuntime.saveGallery(this, public, restricted, true) }
+            verifyRestricted()
         }
     }
 
@@ -238,6 +331,9 @@ class LoginActivity : ComponentActivity() {
     private companion object {
         const val PUBLIC = "https://e-hentai.org"
         const val RESTRICTED = "https://exhentai.org"
+        const val FORUM_LOGIN = "https://forums.e-hentai.org/index.php?act=Login"
+        const val MEMBER = "ipb_member_id"
+        const val HASH = "ipb_pass_hash"
         const val PIXIV_HOME = "$PIXIV_ORIGIN/"
         const val b64Flags = Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP
         val pixivHosts = setOf("pixiv.net", "www.pixiv.net", "accounts.pixiv.net", "app-api.pixiv.net")
