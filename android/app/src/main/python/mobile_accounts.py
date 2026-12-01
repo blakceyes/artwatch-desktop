@@ -54,8 +54,10 @@ def verify_pixiv(header):
         )
     except requests.RequestException:
         raise ValueError("已收到 Pixiv 登录状态，但后台无法连接 Pixiv。请检查网络或系统代理后重试。") from None
-    if response.status_code == 403 or response.headers.get("cf-mitigated", "").lower() == "challenge":
-        raise ValueError("已收到 Pixiv 登录状态，但 Pixiv 拒绝了后台验证。")
+    if response.headers.get("cf-mitigated", "").lower() == "challenge":
+        return json.dumps({"blocked": "challenge", "status": response.status_code})
+    if response.status_code == 403:
+        return json.dumps({"blocked": "forbidden", "status": response.status_code})
     if response.is_redirect or response.status_code == 401:
         raise ValueError("Pixiv 未接受这次登录会话。请在登录页刷新后再验证。")
     if not response.ok:

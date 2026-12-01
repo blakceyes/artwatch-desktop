@@ -84,8 +84,17 @@ class AndroidLogin(TestCase):
         response = requests.Response()
         response.status_code = 403
         get.return_value = response
-        with self.assertRaisesRegex(ValueError, "已收到 Pixiv 登录状态，但 Pixiv 拒绝了后台验证"):
-            mobile_accounts.verify_pixiv("PHPSESSID=42_example")
+        result = json.loads(mobile_accounts.verify_pixiv("PHPSESSID=42_example"))
+        self.assertEqual(result, {"blocked": "forbidden", "status": 403})
+
+    @patch("mobile_accounts.requests.get")
+    def test_pixiv_reports_browser_challenge_even_when_it_is_not_a_403(self, get):
+        response = requests.Response()
+        response.status_code = 503
+        response.headers["cf-mitigated"] = "challenge"
+        get.return_value = response
+        result = json.loads(mobile_accounts.verify_pixiv("PHPSESSID=42_example"))
+        self.assertEqual(result, {"blocked": "challenge", "status": 503})
 
     @patch("mobile_accounts.website_get")
     def test_gallery_login_verifies_each_site_and_drops_stale_restricted_identity(self, get):

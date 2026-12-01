@@ -1,6 +1,8 @@
 <resources>
     <string name="pixiv_home">打开 Pixiv 主页</string>
     <string name="pixiv_session_pending">尚未收到 Pixiv 登录状态。登录完成后可点「打开 Pixiv 主页」继续验证。</string>
+    <string name="pixiv_web_only">Pixiv 网页已登录。站点拒绝后台访问（HTTP %1$d），当前会话无法用于后台订阅。</string>
+    <string name="pixiv_background_refused">Pixiv 拒绝后台验证（HTTP %1$d）。可点「打开 Pixiv 主页」确认网页登录状态。</string>
     <string name="gallery_login_needed">请先登录 E-Hentai</string>
     <string name="gallery_login_result">表站已保存 · 里站 %1$s</string>
 </resources>
